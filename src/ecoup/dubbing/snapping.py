@@ -43,7 +43,7 @@ def change_audio_speed_ffmpeg(audio: np.ndarray, sr: int, speed: float) -> np.nd
             "-vn", "-c:a", "pcm_s16le",
             out_path,
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
         if res.returncode == 0 and os.path.exists(out_path):
             with wave.open(out_path, "rb") as wf:
                 raw = wf.readframes(wf.getnframes())

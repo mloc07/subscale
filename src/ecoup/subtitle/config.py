@@ -16,14 +16,15 @@ class AsrConfig:
     device: str = "auto"              # "auto" | "cuda" | "cpu"
     compute_type: str = "auto"        # "auto" | "float16" | "int8_float16" | "int8" | "float32"
     language: Optional[str] = None    # None = auto-detect; otherwise ISO code, e.g. "en", "zh", "ja", "ko"
-    audio_mode: str = "speech"        # "speech" (standard VAD for vlogs) | "music" (optimized for songs/beats) | "off" (no VAD)
+    audio_mode: str = "off"           # "off" (no VAD + word timestamps, avoids dropping quiet speech) | "soft" | "speech" | "music"
     multilingual_chunking: bool = False # Off by default; when on, uses silence-based chunking
-    vad_filter: bool = True           # Silero VAD: reduces hallucinated text in silence/music
+    vad_filter: bool = True           # Silero VAD when audio_mode != "off"
     vad_min_silence_ms: int = 800
     vad_threshold: float = 0.25
     speech_pad_ms: int = 400
     no_speech_threshold: float = 0.6
     beam_size: int = 5
+    word_timestamps: bool = True      # Word-level alignment prevents dragged-out subtitles
     condition_on_previous_text: bool = False  # False reduces repetition loops
     initial_prompt: Optional[str] = None      # Vocabulary / lyrics / proper nouns hint
     language_whitelist: Optional[list[str]] = None # Restrict allowed languages when auto-detecting
@@ -34,8 +35,8 @@ class AsrConfig:
             raise ValueError("subtitle.asr.model must be non-empty.")
         if self.device not in ("auto", "cuda", "cpu"):
             raise ValueError(f"subtitle.asr.device must be auto/cuda/cpu, got '{self.device}'.")
-        if self.audio_mode not in ("music", "speech", "off"):
-            raise ValueError(f"subtitle.asr.audio_mode must be 'music', 'speech', or 'off', got '{self.audio_mode}'.")
+        if self.audio_mode not in ("off", "soft", "speech", "music"):
+            raise ValueError(f"subtitle.asr.audio_mode must be 'off', 'soft', 'speech', or 'music', got '{self.audio_mode}'.")
         if self.beam_size < 1:
             raise ValueError("subtitle.asr.beam_size must be >= 1.")
         if self.vad_min_silence_ms < 0:
@@ -47,9 +48,14 @@ class SegmentConfig:
     max_chars_per_line: int = 42
     max_lines: int = 2
     min_duration: float = 0.8         # seconds; shorter segments are merged with a neighbour
-    max_duration: float = 7.0         # seconds; longer segments are split
+    max_duration: float = 5.5         # seconds; longer segments are split
     max_chars_per_second: float = 20.0
     merge_gap: float = 0.3            # only merge short segments separated by <= this gap
+    max_word_gap: float = 0.85        # seconds; break cue when pause between words exceeds this
+    max_word_duration: float = 2.0    # seconds; clamp anomalous single-word DTW spans
+    max_tail_extend: float = 0.4      # seconds; cap reading-speed extension into trailing silence
+    lead_in: float = 0.18             # seconds; display cues slightly before speech onset for instant perception
+    max_onset_snap: float = 0.80      # seconds; max backward snap to acoustic speech onset in WAV
 
     def validate(self) -> None:
         if self.max_chars_per_line < 8:
@@ -60,16 +66,26 @@ class SegmentConfig:
             raise ValueError("subtitle.segment: need 0 < min_duration < max_duration.")
         if self.max_chars_per_second <= 0:
             raise ValueError("subtitle.segment.max_chars_per_second must be > 0.")
+        if self.max_word_gap <= 0:
+            raise ValueError("subtitle.segment.max_word_gap must be > 0.")
+        if self.max_word_duration <= 0:
+            raise ValueError("subtitle.segment.max_word_duration must be > 0.")
+        if self.max_tail_extend < 0:
+            raise ValueError("subtitle.segment.max_tail_extend must be >= 0.")
+        if self.lead_in < 0:
+            raise ValueError("subtitle.segment.lead_in must be >= 0.")
+        if self.max_onset_snap < 0:
+            raise ValueError("subtitle.segment.max_onset_snap must be >= 0.")
 
 
 @dataclass
 class TranslateConfig:
     backend: str = "gemini"
-    model: str = "gemini-3.1-flash-lite"   # verified via models.list (see docs/subtitle_notes.md)
-    fallback_models: list = field(default_factory=lambda: ["gemini-3.5-flash-lite", "gemini-2.5-flash-lite"])
+    model: str = "gemini-3.5-flash"        # verified via models.list (see docs/subtitle_notes.md)
+    fallback_models: list = field(default_factory=lambda: ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite"])
     target_language: str = "vi"
     batch_size: int = 25               # segments per request
-    context_segments: int = 3          # previous/next segments given as read-only context
+    context_segments: int = 5          # previous/next segments given as read-only context
     temperature: float = 0.3
     timeout_s: float = 120.0
     max_retries: int = 4

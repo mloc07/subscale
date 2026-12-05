@@ -63,7 +63,7 @@ def mux_video_with_audio(
         str(output_video_path),
     ]
 
-    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
     if res.returncode != 0 or not output_video_path.exists() or output_video_path.stat().st_size == 0:
         raise RuntimeError(f"FFmpeg muxing failed: {res.stderr.strip()[:400]}")
 

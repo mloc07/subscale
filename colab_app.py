@@ -535,6 +535,7 @@ def run_transcribe_only(
     whisper_model_choice: str,
     initial_prompt_input: str,
     use_demucs_choice: bool,
+    word_timestamps_choice: bool = True,
     progress=gr.Progress(track_tqdm=False),
 ):
     """Run ASR only and return original SRT text for preview and manual editing."""
@@ -549,8 +550,9 @@ def run_transcribe_only(
     cfg = SubtitleConfig()
     if audio_mode_choice:
         mode_token = audio_mode_choice.split()[0].strip().lower()
-        if mode_token in ("music", "speech", "off"):
+        if mode_token in ("music", "speech", "soft", "off"):
             cfg.asr.audio_mode = mode_token
+    cfg.asr.word_timestamps = bool(word_timestamps_choice)
     if not source_lang_choice or "auto" in source_lang_choice.lower():
         cfg.asr.language = None
     else:
@@ -603,6 +605,7 @@ def run_subtitle(
     initial_prompt_input: str = "",
     custom_srt_input: str = "",
     use_demucs_choice: bool = False,
+    word_timestamps_choice: bool = True,
     progress=gr.Progress(track_tqdm=False),
 ):
     """Execute automatic subtitle pipeline (Audio extract -> Whisper ASR -> Gemini Translate -> Burn-in)."""
@@ -642,8 +645,9 @@ def run_subtitle(
     # Audio mode & VAD resolution
     if audio_mode_choice:
         mode_token = audio_mode_choice.split()[0].strip().lower()
-        if mode_token in ("music", "speech", "off"):
+        if mode_token in ("music", "speech", "soft", "off"):
             cfg.asr.audio_mode = mode_token
+    cfg.asr.word_timestamps = bool(word_timestamps_choice)
 
     # Source language resolution
     if not source_lang_choice or "auto" in source_lang_choice.lower():
@@ -1615,15 +1619,20 @@ def create_ui():
 
                             sub_audio_mode_dd = gr.Dropdown(
                                 choices=[
-                                    "speech (Hội thoại / Vlog / Phim - Lọc tiếng ồn chuẩn)",
+                                    "off (Tắt VAD + Căn mốc từng từ - Không bỏ sót thoại, khuyên dùng)",
+                                    "soft (VAD nhạy 0.20 - Giọng thì thầm ASMR có tạp âm)",
+                                    "speech (VAD chuẩn 0.50 - Hội thoại rõ, lọc ồn mạnh)",
                                     "music (Âm nhạc / MV / Beat dày - Bắt trọn lời bài hát)",
-                                    "off (Tắt hoàn toàn bộ lọc VAD)",
                                 ],
-                                value="speech (Hội thoại / Vlog / Phim - Lọc tiếng ồn chuẩn)",
+                                value="off (Tắt VAD + Căn mốc từng từ - Không bỏ sót thoại, khuyên dùng)",
                                 label="Chế độ âm thanh (VAD Audio Mode)",
-                                info="Mặc định 'speech' cho vlog/hội thoại lọc ồn; chọn 'music' hoặc 'off' cho bài hát/MV để không bị nuốt lời.",
+                                info="Mặc định 'off' kết hợp căn mốc từng từ giúp giữ 100% thoại (kể cả ASMR) và tránh kéo dài phụ đề; chọn 'soft'/'speech' nếu nền quá ồn.",
                             )
                             with gr.Row():
+                                sub_word_ts_cb = gr.Checkbox(
+                                    value=True,
+                                    label="Căn mốc thời gian từng từ (Word Timestamps - Chống kéo dài phụ đề)",
+                                )
                                 sub_use_demucs_cb = gr.Checkbox(
                                     value=False,
                                     label="Tách giọng hát bằng AI (Demucs Vocal Separation - Tối ưu cho bài hát/MV có beat lớn)",
@@ -1650,12 +1659,11 @@ def create_ui():
                                 )
                                 sub_gemini_dd = gr.Dropdown(
                                     choices=[
-                                        "gemini-3.1-flash-lite (Nhanh & Tối ưu chi phí)",
-                                        "gemini-3.5-flash-lite",
-                                        "gemini-2.5-flash-lite",
-                                        "gemini-3.5-flash",
+                                        "gemini-3.5-flash (Chất lượng dịch cao nhất - Khuyên dùng)",
+                                        "gemini-3.1-flash-lite (Nhanh & Tiết kiệm)",
+                                        "gemini-3.5-flash-lite (Siêu nhẹ)",
                                     ],
-                                    value="gemini-3.1-flash-lite (Nhanh & Tối ưu chi phí)",
+                                    value="gemini-3.5-flash (Chất lượng dịch cao nhất - Khuyên dùng)",
                                     label="Mô hình dịch thuật (Gemini)",
                                     scale=3,
                                 )
@@ -1772,6 +1780,7 @@ def create_ui():
                     sub_initial_prompt_tb,
                     sub_preview_srt_tb,
                     sub_use_demucs_cb,
+                    sub_word_ts_cb,
                 ]
 
                 sub_outputs = [
@@ -1798,6 +1807,7 @@ def create_ui():
                         sub_whisper_dd,
                         sub_initial_prompt_tb,
                         sub_use_demucs_cb,
+                        sub_word_ts_cb,
                     ],
                     outputs=[sub_preview_srt_tb, sub_status_tb],
                 )

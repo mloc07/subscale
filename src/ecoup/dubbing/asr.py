@@ -147,8 +147,23 @@ def transcribe_dialogue(
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     compute_type = "float16" if device == "cuda" else "int8"
+    if device == "cuda" and options.model_size.lower().startswith(("large", "medium")):
+        try:
+            _, total_bytes = torch.cuda.mem_get_info()
+            if total_bytes / (1024 ** 3) <= 6.5:
+                compute_type = "int8_float16"
+        except Exception:
+            pass
 
-    model = WhisperModel(options.model_size, device=device, compute_type=compute_type)
+    try:
+        model = WhisperModel(options.model_size, device=device, compute_type=compute_type)
+    except Exception as exc:
+        if device == "cuda" and compute_type == "float16" and "out of memory" in str(exc).lower():
+            gc.collect()
+            torch.cuda.empty_cache()
+            model = WhisperModel(options.model_size, device=device, compute_type="int8_float16")
+        else:
+            raise
     audio_arr = load_wav_float32(audio_path, target_sr=16000)
 
     whisper_segments, info = model.transcribe(

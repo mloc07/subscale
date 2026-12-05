@@ -48,6 +48,10 @@ class TranslationError(RuntimeError):
     """Non-recoverable translation failure (e.g. invalid API key)."""
 
 
+class ModelNotFoundError(TranslationError):
+    """Model ID not found or deprecated (404)."""
+
+
 class BlockedError(RuntimeError):
     """The API blocked or refused the response (safety/policy)."""
 
@@ -141,12 +145,16 @@ class GeminiTranslator:
         target = _lang_name(self.cfg.target_language)
         parts = [
             f"You are a professional subtitle translator. Translate subtitle lines from {_lang_name(source_language)} into natural, "
-            f"fluent {target}.",
-            "Be faithful: keep the meaning, tone, register, emotion and any coarse language of the speaker; do not summarise, "
+            f"idiomatic, fluent {target}.",
+            "Be faithful: keep the meaning, tone, register, emotion and any colloquial/coarse language of the speaker; do not summarise, "
             "omit, censor or add explanations.",
-            "Keep pronouns / forms of address natural and consistent across the whole dialogue "
-            "(for Vietnamese choose appropriate anh/chị/em/tôi/bạn/mày/tao... from context and keep them stable).",
-            "Keep each line short enough for subtitles. Keep proper names consistent. Preserve numbers.",
+            "PRONOUN & REGISTER LOCK: Infer the speaker(s)' relationship and register from the dialogue, user context note, and any previous "
+            "translations provided. Lock onto ONE consistent set of pronouns/forms of address (e.g. anh/em, tôi/bạn, or tao/mày) and maintain "
+            "that exact choice consistently across the entire video. Never jump randomly between pronouns for the same speaker.",
+            "ASR ERROR & FRAGMENT AWARENESS: Input lines come from Whisper ASR and may contain phonetic/homophone errors (especially in Chinese/CJK), "
+            "missing punctuation, or clauses split across consecutive lines. Infer the speaker's actual intended meaning from surrounding context "
+            "instead of translating misheard characters or slang literally (never produce nonsensical Sino-Vietnamese calques).",
+            "Keep each line concise for subtitles. Keep proper names consistent. Preserve numbers.",
             "Return ONLY a JSON array of objects {\"id\": <same id>, \"text\": <translation>} with exactly one object per input id, "
             "in the same order. Never merge, split or drop lines.",
         ]
@@ -159,13 +167,31 @@ class GeminiTranslator:
 
     @staticmethod
     def _user_prompt(batch: Sequence[Segment], before: Sequence[Segment], after: Sequence[Segment]) -> str:
-        def lines(segs):
+        def before_lines(segs):
+            if not segs:
+                return "(none)"
+            rows = []
+            for s in segs:
+                src = getattr(s, "source", None)
+                if src is not None:
+                    rows.append(f"- {src}  =>  {s.text}")
+                else:
+                    rows.append(f"- {s.text}")
+            return "\n".join(rows)
+
+        def after_lines(segs):
             return "\n".join(f"- {s.text}" for s in segs) or "(none)"
 
+        has_translated_before = any(getattr(s, "source", None) is not None for s in before)
+        before_header = (
+            "Previous lines with their translations (context only — maintain the exact same pronouns, tone and terminology; do NOT re-translate):\n"
+            if has_translated_before
+            else "Previous lines (context only, do NOT translate):\n"
+        )
         payload = [{"id": i, "text": s.text} for i, s in enumerate(batch)]
         return (
-            "Previous lines (context only, do NOT translate):\n" + lines(before) + "\n\n"
-            "Following lines (context only, do NOT translate):\n" + lines(after) + "\n\n"
+            before_header + before_lines(before) + "\n\n"
+            "Following lines (context only, do NOT translate):\n" + after_lines(after) + "\n\n"
             "Translate these lines:\n" + json.dumps(payload, ensure_ascii=False)
         )
 
@@ -173,9 +199,12 @@ class GeminiTranslator:
     def _cache_key(self, batch, before, after, source_language) -> str:
         blob = json.dumps(
             {
+                "pv": 2,
                 "m": self.cfg.model, "t": self.cfg.target_language, "temp": self.cfg.temperature,
                 "note": self.cfg.context_note, "gl": self.cfg.glossary, "src": source_language,
-                "b": [s.text for s in batch], "pre": [s.text for s in before], "post": [s.text for s in after],
+                "b": [s.text for s in batch],
+                "pre": [(getattr(s, "source", s.text), s.text) for s in before],
+                "post": [s.text for s in after],
             },
             ensure_ascii=False, sort_keys=True,
         )
@@ -221,6 +250,8 @@ class GeminiTranslator:
             code = getattr(exc, "code", None)
             if code in _RETRYABLE_CODES or isinstance(exc, (TimeoutError, ConnectionError)):
                 raise RetryableError(msg[:300]) from None
+            if code == 404:
+                raise ModelNotFoundError(f"Model '{self._model}' not found/deprecated (404): {msg[:250]}") from None
             if code in (401, 403):
                 raise TranslationError(f"API authentication/permission error ({code}): {msg[:200]}") from None
             if code == 400 and "block" in msg.lower():
@@ -264,7 +295,7 @@ class GeminiTranslator:
         """
         models = [self.cfg.model] + [m for m in self.cfg.fallback_models if m != self.cfg.model]
         start = models.index(self._model) if self._model in models else 0
-        last_exc: Optional[Exception] = None
+        tried_errors: list[str] = []
         for model in models[start:]:
             self._model = model
             attempt = 0
@@ -273,16 +304,20 @@ class GeminiTranslator:
                     raise TranslationError("cancelled")
                 try:
                     return self._call_api(batch, before, after, source_language)
+                except ModelNotFoundError as exc:
+                    tried_errors.append(f"{model}: {exc}")
+                    self.stats["model_switches"] = self.stats.get("model_switches", 0) + 1
+                    break
                 except RetryableError as exc:
-                    last_exc = exc
                     if attempt >= self.cfg.max_retries:
+                        tried_errors.append(f"{model}: {exc}")
                         self.stats["model_switches"] = self.stats.get("model_switches", 0) + 1
                         break
                     self.stats["retries"] += 1
                     self._sleep(min(60.0, 2.0 ** attempt + 0.5))
                     attempt += 1
         raise TranslationError(
-            f"All translation models unavailable ({', '.join(models[start:])}); last error: {last_exc}. "
+            f"All translation models unavailable ({', '.join(models[start:])}); details: {' | '.join(tried_errors)}. "
             "Re-run later: finished batches are cached."
         )
 
@@ -307,7 +342,8 @@ class GeminiTranslator:
                 mid = len(batch) // 2
                 left = self.translate(batch[:mid], context_before, list(batch[mid:mid + self.cfg.context_segments]) or context_after,
                                       source_language)
-                right = self.translate(batch[mid:], list(batch[max(0, mid - self.cfg.context_segments):mid]) or context_before,
+                right_before = list(left[-self.cfg.context_segments:]) if self.cfg.context_segments > 0 else []
+                right = self.translate(batch[mid:], right_before or context_before,
                                        context_after, source_language)
                 return left + right
             return [self._single_failure(batch[0], str(exc), source_language, context_before, context_after)]

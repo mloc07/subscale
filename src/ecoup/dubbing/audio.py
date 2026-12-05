@@ -39,7 +39,7 @@ def probe_audio_info(video: str | Path) -> dict:
         "-of", "json",
         str(video),
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
     if res.returncode != 0:
         raise AudioProcessingError(f"ffprobe failed: {res.stderr.strip()[:300]}")
 
@@ -96,7 +96,7 @@ def extract_original_hq(
         "-c:a", "pcm_s16le",
         str(output_wav),
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
     if res.returncode != 0 or not output_wav.exists() or output_wav.stat().st_size == 0:
         raise AudioProcessingError(f"FFmpeg audio extraction failed: {res.stderr.strip()[:400]}")
 
@@ -162,7 +162,7 @@ def separate_stems(
         str(audio_path),
     ]
 
-    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
     if res.returncode != 0:
         raise AudioProcessingError(f"Demucs stem separation failed (code {res.returncode}): {res.stderr.strip()[:500]}")
 

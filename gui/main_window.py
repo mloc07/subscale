@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import copy
+import gc
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Optional
@@ -51,6 +54,11 @@ from ecoup.config import (
 from ecoup.engine.onnx_engine import OnnxUpscaleEngine
 from ecoup.pipeline import UpscalePipeline
 from ecoup.video_io import get_video_metadata, VideoMetadata
+from ecoup.subtitle.queue import (
+    SubtitleQueueItem,
+    build_sub_output_path,
+    discover_videos_in_folder,
+)
 
 
 DARK_STYLE = """
@@ -58,7 +66,7 @@ QMainWindow, QWidget {
     background-color: #18181b;
     color: #e4e4e7;
     font-family: 'Segoe UI', system-ui, sans-serif;
-    font-size: 13px;
+    font-size: 10pt;
 }
 QGroupBox {
     border: 1px solid #2e2e33;
@@ -121,7 +129,7 @@ QTextEdit {
     border-radius: 4px;
     color: #a1a1aa;
     font-family: 'Consolas', 'Courier New', monospace;
-    font-size: 11px;
+    font-size: 8.5pt;
 }
 QTabWidget::pane {
     border: 1px solid #2e2e33;
@@ -146,6 +154,36 @@ QTabBar::tab:selected {
 }
 QTabBar::tab:hover {
     color: #f4f4f5;
+}
+QScrollArea#subScrollArea {
+    border: none;
+    background-color: transparent;
+}
+QTableWidget {
+    background-color: #18181b;
+    alternate-background-color: #1c1c21;
+    border: 1px solid #3f3f46;
+    border-radius: 4px;
+    gridline-color: #27272a;
+    color: #f4f4f5;
+    font-size: 9pt;
+}
+QTableWidget::item {
+    padding: 4px 6px;
+}
+QTableWidget::item:selected {
+    background-color: #1e3a8a;
+    color: #ffffff;
+}
+QHeaderView::section {
+    background-color: #27272a;
+    color: #e4e4e7;
+    border: none;
+    border-right: 1px solid #3f3f46;
+    border-bottom: 1px solid #3f3f46;
+    padding: 5px 8px;
+    font-size: 9pt;
+    font-weight: 600;
 }
 """
 
@@ -210,51 +248,167 @@ class PipelineWorker(QThread):
 
 
 class SubtitleWorker(QThread):
-    """Background worker thread for running the subtitle pipeline."""
-    progress_sig = pyqtSignal(str, float)
-    log_sig = pyqtSignal(str)
-    finished_sig = pyqtSignal(bool, object, str)
+    """Background worker thread running a sequential subtitle queue."""
 
-    def __init__(self, config, input_path: str, output_path: str, out_dir: str):
+    item_progress_sig = pyqtSignal(int, str, float, int, int)
+    item_status_sig = pyqtSignal(int, str, str)
+    item_finished_sig = pyqtSignal(int, str, object, str)
+    log_sig = pyqtSignal(str)
+    queue_finished_sig = pyqtSignal(dict)
+
+    def __init__(self, config, items: list[dict], skip_existing: bool = True):
         super().__init__()
         self.config = config
-        self.input_path = input_path
-        self.output_path = output_path
-        self.out_dir = out_dir
+        self._items = [dict(it) for it in items]
+        self.skip_existing = skip_existing
+        self._lock = threading.Lock()
+        self._cancelled = False
         self.pipeline = None
+        self._active_item_id: Optional[int] = None
+
+    def enqueue_items(self, new_items: list[dict]) -> None:
+        with self._lock:
+            for it in new_items:
+                self._items.append(dict(it))
+
+    def remove_item(self, item_id: int) -> bool:
+        with self._lock:
+            if item_id == self._active_item_id:
+                return False
+            for idx, it in enumerate(self._items):
+                if it["item_id"] == item_id:
+                    if it.get("status") == "pending":
+                        del self._items[idx]
+                        return True
+                    return False
+        return False
 
     def run(self):
-        try:
-            from ecoup.subtitle.pipeline import SubtitlePipeline
+        from ecoup.subtitle.pipeline import SubtitlePipeline
 
-            step_names = {
-                "audio": "Tách âm thanh",
-                "asr": "Nhận dạng giọng nói (Whisper)",
-                "normalize": "Chuẩn hóa câu thoại",
-                "translate": "Dịch tiếng Việt (Gemini)",
-                "srt": "Xuất phụ đề SRT",
-                "burn": "Ghép cứng video (FFmpeg libass)",
-            }
+        step_names = {
+            "audio": "Tách âm thanh",
+            "asr": "Nhận dạng giọng nói (Whisper)",
+            "normalize": "Chuẩn hóa câu thoại",
+            "translate": "Dịch tiếng Việt (Gemini)",
+            "srt": "Xuất phụ đề SRT",
+            "burn": "Ghép cứng video (FFmpeg libass)",
+        }
 
-            def on_progress(step: str, frac: float):
+        done_count = 0
+        skipped_count = 0
+        failed_count = 0
+        cancelled_count = 0
+
+        while True:
+            with self._lock:
+                if self._cancelled:
+                    break
+                next_item = None
+                next_pos = 0
+                total_count = len(self._items)
+                for idx, it in enumerate(self._items, start=1):
+                    if it.get("status") == "pending":
+                        next_item = it
+                        next_pos = idx
+                        break
+                if next_item is None:
+                    break
+                item_id = int(next_item["item_id"])
+                input_path = next_item["input_path"]
+                output_path = next_item["output_path"]
+                out_dir = next_item["out_dir"]
+
+            inp_name = Path(input_path).name
+
+            if self.skip_existing:
+                expected_artifact = (
+                    Path(output_path)
+                    if self.config.burn_in
+                    else Path(out_dir) / f"{Path(input_path).stem}.{self.config.translate.target_language}.srt"
+                )
+                if expected_artifact.exists() and expected_artifact.stat().st_size > 0:
+                    with self._lock:
+                        next_item["status"] = "skipped"
+                    msg = f"Đã bỏ qua (đã có {expected_artifact.name})"
+                    self.log_sig.emit(f"[Hàng đợi {next_pos}/{total_count}] Bỏ qua: {inp_name} -> {expected_artifact.name}")
+                    self.item_finished_sig.emit(item_id, "skipped", None, msg)
+                    skipped_count += 1
+                    continue
+
+            with self._lock:
+                if self._cancelled:
+                    break
+                next_item["status"] = "running"
+                self._active_item_id = item_id
+
+            self.item_status_sig.emit(item_id, "running", "Đang bắt đầu...")
+            self.log_sig.emit(
+                f"[Hàng đợi {next_pos}/{total_count}] Bắt đầu: {inp_name} -> {Path(output_path).name}"
+            )
+
+            def on_progress(step: str, frac: float, _id=item_id, _pos=next_pos, _tot=total_count):
                 name = step_names.get(step, step)
-                self.progress_sig.emit(step, frac)
-                self.log_sig.emit(f"[Phụ đề - {name}] Tiến độ: {int(frac * 100)}%")
+                self.item_progress_sig.emit(_id, step, frac, _pos, _tot)
+                self.log_sig.emit(f"[Phụ đề {_pos}/{_tot} - {name}] Tiến độ: {int(frac * 100)}%")
 
-            self.pipeline = SubtitlePipeline(config=self.config, on_progress=on_progress)
-            self.log_sig.emit(f"Bắt đầu quy trình phụ đề cho: {Path(self.input_path).name}")
-            rep = self.pipeline.run(self.input_path, output=self.output_path, out_dir=self.out_dir)
+            try:
+                item_cfg = copy.deepcopy(self.config)
+                item_cfg.translate.cache_dir = str(Path(out_dir) / "sub_cache")
+                self.pipeline = SubtitlePipeline(config=item_cfg, on_progress=on_progress)
+                rep = self.pipeline.run(input_path, output=output_path, out_dir=out_dir)
 
-            if rep.cancelled:
-                self.finished_sig.emit(False, rep, "Tiến trình tạo phụ đề đã bị hủy.")
-            else:
-                self.finished_sig.emit(True, rep, f"Tạo phụ đề thành công! ({rep.cues} câu thoại)")
-        except Exception as e:
-            self.finished_sig.emit(False, None, str(e))
+                if rep.cancelled or self._cancelled:
+                    with self._lock:
+                        next_item["status"] = "cancelled"
+                    cancelled_count += 1
+                    self.item_finished_sig.emit(item_id, "cancelled", rep, "Đã hủy")
+                    break
+                else:
+                    with self._lock:
+                        next_item["status"] = "done"
+                    done_count += 1
+                    self.item_finished_sig.emit(
+                        item_id, "done", rep, f"Hoàn tất ({rep.cues} câu)"
+                    )
+            except Exception as e:
+                if self._cancelled:
+                    with self._lock:
+                        next_item["status"] = "cancelled"
+                    cancelled_count += 1
+                    self.item_finished_sig.emit(item_id, "cancelled", None, "Đã hủy")
+                    break
+                with self._lock:
+                    next_item["status"] = "failed"
+                failed_count += 1
+                self.log_sig.emit(f"[Phụ đề lỗi - {inp_name}] {e}")
+                self.item_finished_sig.emit(item_id, "failed", None, f"Lỗi: {e}")
+            finally:
+                with self._lock:
+                    self._active_item_id = None
+                    self.pipeline = None
+                gc.collect()
+                try:
+                    import torch
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                except Exception:
+                    pass
+
+        self.queue_finished_sig.emit({
+            "done": done_count,
+            "skipped": skipped_count,
+            "failed": failed_count,
+            "cancelled": cancelled_count,
+            "was_cancelled": self._cancelled,
+        })
 
     def cancel(self):
-        if self.pipeline:
-            self.pipeline.cancel()
+        with self._lock:
+            self._cancelled = True
+            active_pipe = self.pipeline
+        if active_pipe:
+            active_pipe.cancel()
 
 
 class DubbingWorker(QThread):
@@ -487,6 +641,9 @@ class MainWindow(QMainWindow):
         self.is_paused = False
         self.meta: Optional[VideoMetadata] = None
         self.sub_meta: Optional[VideoMetadata] = None
+        self.sub_queue_items: list[SubtitleQueueItem] = []
+        self._sub_next_item_id: int = 1
+        self.sub_last_folder: Optional[Path] = None
         self.dub_meta: Optional[VideoMetadata] = None
 
         self._build_ui()
@@ -559,7 +716,7 @@ class MainWindow(QMainWindow):
         file_layout.addWidget(browse_out_btn, 1, 2)
 
         self.meta_label = QLabel("Chưa chọn video")
-        self.meta_label.setStyleSheet("color: #71717a; font-family: monospace; font-size: 11px;")
+        self.meta_label.setStyleSheet("color: #71717a; font-family: monospace; font-size: 8.5pt;")
         file_layout.addWidget(self.meta_label, 2, 1, 1, 2)
         layout.addWidget(file_box)
 
@@ -758,38 +915,97 @@ class MainWindow(QMainWindow):
         return tab
 
     def _build_subtitle_tab(self) -> QWidget:
+        scroll = QScrollArea()
+        scroll.setObjectName("subScrollArea")
+        scroll.setWidgetResizable(True)
+
         tab = QWidget()
         layout = QVBoxLayout(tab)
         layout.setSpacing(10)
         layout.setContentsMargins(8, 10, 8, 8)
 
-        # File box
-        file_box = QWidget()
-        file_box.setStyleSheet("background-color: #202023; border: 1px solid #2e2e33; border-radius: 6px; padding: 6px;")
-        file_layout = QGridLayout(file_box)
-        file_layout.setContentsMargins(10, 10, 10, 10)
-        file_layout.setSpacing(8)
+        # Queue & Folder selection box
+        queue_box = QWidget()
+        queue_box.setStyleSheet("background-color: #202023; border: 1px solid #2e2e33; border-radius: 6px;")
+        q_layout = QVBoxLayout(queue_box)
+        q_layout.setContentsMargins(10, 10, 10, 10)
+        q_layout.setSpacing(8)
 
-        file_layout.addWidget(QLabel("Video nguồn:"), 0, 0)
-        self.sub_input_edit = QLineEdit()
-        self.sub_input_edit.setPlaceholderText("Chọn video cần tạo phụ đề (.mp4, .mkv, .mov)...")
-        file_layout.addWidget(self.sub_input_edit, 0, 1)
-        browse_in_btn = QPushButton("Chọn...")
-        browse_in_btn.clicked.connect(self._browse_sub_input)
-        file_layout.addWidget(browse_in_btn, 0, 2)
+        toolbar = QHBoxLayout()
+        toolbar.setSpacing(6)
+        self.sub_add_folder_btn = QPushButton("📁 Chọn thư mục vào...")
+        self.sub_add_folder_btn.clicked.connect(self._browse_sub_folder)
+        toolbar.addWidget(self.sub_add_folder_btn)
 
-        file_layout.addWidget(QLabel("Video ra (MP4):"), 1, 0)
-        self.sub_output_edit = QLineEdit()
-        self.sub_output_edit.setPlaceholderText("Đường dẫn lưu video có phụ đề...")
-        file_layout.addWidget(self.sub_output_edit, 1, 1)
-        browse_out_btn = QPushButton("Lưu tại...")
-        browse_out_btn.clicked.connect(self._browse_sub_output)
-        file_layout.addWidget(browse_out_btn, 1, 2)
+        self.sub_add_files_btn = QPushButton("➕ Thêm video...")
+        self.sub_add_files_btn.clicked.connect(self._browse_sub_files)
+        toolbar.addWidget(self.sub_add_files_btn)
 
-        self.sub_meta_label = QLabel("Chưa chọn video")
-        self.sub_meta_label.setStyleSheet("color: #71717a; font-family: monospace; font-size: 11px;")
-        file_layout.addWidget(self.sub_meta_label, 2, 1, 1, 2)
-        layout.addWidget(file_box)
+        self.sub_recursive_chk = QCheckBox("Quét thư mục con")
+        self.sub_recursive_chk.setChecked(False)
+        toolbar.addWidget(self.sub_recursive_chk)
+
+        toolbar.addStretch()
+
+        self.sub_remove_btn = QPushButton("Xóa chọn")
+        self.sub_remove_btn.clicked.connect(self._remove_selected_sub_items)
+        toolbar.addWidget(self.sub_remove_btn)
+
+        self.sub_clear_done_btn = QPushButton("Xóa đã xong")
+        self.sub_clear_done_btn.clicked.connect(self._clear_done_sub_items)
+        toolbar.addWidget(self.sub_clear_done_btn)
+
+        self.sub_clear_all_btn = QPushButton("Xóa hết")
+        self.sub_clear_all_btn.clicked.connect(self._clear_all_sub_items)
+        toolbar.addWidget(self.sub_clear_all_btn)
+        q_layout.addLayout(toolbar)
+
+        out_row = QHBoxLayout()
+        out_row.setSpacing(8)
+        out_row.addWidget(QLabel("Thư mục lưu:"))
+        self.sub_out_dir_edit = QLineEdit()
+        self.sub_out_dir_edit.setPlaceholderText("Để trống = lưu cùng thư mục video gốc (<tên_gốc>_sub.mp4)")
+        self.sub_out_dir_edit.textChanged.connect(self._refresh_sub_queue_output_paths)
+        out_row.addWidget(self.sub_out_dir_edit, 1)
+
+        browse_out_dir_btn = QPushButton("Chọn thư mục...")
+        browse_out_dir_btn.clicked.connect(self._browse_sub_output_dir)
+        out_row.addWidget(browse_out_dir_btn)
+
+        clear_out_dir_btn = QPushButton("Cùng gốc")
+        clear_out_dir_btn.clicked.connect(lambda: self.sub_out_dir_edit.clear())
+        out_row.addWidget(clear_out_dir_btn)
+        q_layout.addLayout(out_row)
+
+        self.sub_queue_table = QTableWidget(0, 3)
+        self.sub_queue_table.setHorizontalHeaderLabels([
+            "Video nguồn",
+            "Tên xuất (<tên_gốc>_sub.mp4)",
+            "Trạng thái",
+        ])
+        self.sub_queue_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.sub_queue_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.sub_queue_table.setAlternatingRowColors(True)
+        self.sub_queue_table.verticalHeader().setVisible(False)
+        self.sub_queue_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.sub_queue_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.sub_queue_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
+        self.sub_queue_table.setColumnWidth(2, 175)
+        self.sub_queue_table.setMinimumHeight(150)
+        self.sub_queue_table.setMaximumHeight(220)
+        q_layout.addWidget(self.sub_queue_table)
+
+        footer_row = QHBoxLayout()
+        self.sub_queue_summary_label = QLabel("Hàng đợi: 0 video")
+        self.sub_queue_summary_label.setStyleSheet("color: #a1a1aa; font-size: 8.5pt;")
+        footer_row.addWidget(self.sub_queue_summary_label)
+        footer_row.addStretch()
+        self.sub_skip_existing_chk = QCheckBox("Bỏ qua nếu đã có _sub.mp4")
+        self.sub_skip_existing_chk.setChecked(True)
+        footer_row.addWidget(self.sub_skip_existing_chk)
+        q_layout.addLayout(footer_row)
+
+        layout.addWidget(queue_box)
 
         # Settings box
         settings_box = QWidget()
@@ -835,10 +1051,9 @@ class MainWindow(QMainWindow):
         g_col.addWidget(QLabel("Mô hình Dịch (Gemini):"))
         self.sub_gemini_combo = QComboBox()
         self.sub_gemini_combo.addItems([
-            "gemini-3.1-flash-lite (Nhanh & Tối ưu chi phí)",
-            "gemini-3.5-flash-lite",
-            "gemini-2.5-flash-lite",
-            "gemini-3.5-flash",
+            "gemini-3.5-flash (Chất lượng dịch cao nhất - Khuyên dùng)",
+            "gemini-3.1-flash-lite (Nhanh & Tiết kiệm)",
+            "gemini-3.5-flash-lite (Siêu nhẹ)",
         ])
         g_col.addWidget(self.sub_gemini_combo)
         row1.addLayout(g_col)
@@ -875,11 +1090,27 @@ class MainWindow(QMainWindow):
         self.sub_burn_chk.setChecked(True)
         self.sub_bilingual_chk = QCheckBox("Hiển thị song ngữ (Gốc ở trên, dịch ở dưới)")
         self.sub_bilingual_chk.setChecked(False)
+        self.sub_word_ts_chk = QCheckBox("Căn mốc từng từ (Chống kéo dài sub)")
+        self.sub_word_ts_chk.setChecked(True)
         chk_row.addWidget(self.sub_burn_chk)
-        chk_row.addSpacing(20)
+        chk_row.addSpacing(14)
         chk_row.addWidget(self.sub_bilingual_chk)
+        chk_row.addSpacing(14)
+        chk_row.addWidget(self.sub_word_ts_chk)
         chk_row.addStretch()
         set_layout.addLayout(chk_row)
+
+        vad_row = QHBoxLayout()
+        vad_row.addWidget(QLabel("Chế độ lọc âm thanh (VAD):"))
+        self.sub_audio_mode_combo = QComboBox()
+        self.sub_audio_mode_combo.addItems([
+            "off (Tắt VAD + Căn mốc từng từ - Không bỏ sót thoại)",
+            "soft (VAD nhạy 0.20 - Giọng thì thầm ASMR có tạp âm)",
+            "speech (VAD chuẩn 0.50 - Hội thoại rõ, lọc ồn mạnh)",
+            "music (Âm nhạc / MV - Bắt trọn lời bài hát)",
+        ])
+        vad_row.addWidget(self.sub_audio_mode_combo, 1)
+        set_layout.addLayout(vad_row)
         layout.addWidget(settings_box)
 
         # Progress Box
@@ -898,7 +1129,7 @@ class MainWindow(QMainWindow):
         prog_layout.addWidget(self.sub_progress_bar)
 
         btn_line = QHBoxLayout()
-        self.sub_start_btn = QPushButton("Bắt đầu tạo Phụ đề")
+        self.sub_start_btn = QPushButton("Bắt đầu hàng đợi")
         self.sub_start_btn.setObjectName("primaryBtn")
         self.sub_start_btn.clicked.connect(self._start_subtitle)
         btn_line.addWidget(self.sub_start_btn)
@@ -910,14 +1141,15 @@ class MainWindow(QMainWindow):
         btn_line.addWidget(self.sub_cancel_btn)
 
         btn_line.addStretch()
-        open_sub_folder_btn = QPushButton("Mở thư mục")
+        open_sub_folder_btn = QPushButton("Mở thư mục lưu")
         open_sub_folder_btn.clicked.connect(self._open_sub_folder)
         btn_line.addWidget(open_sub_folder_btn)
         prog_layout.addLayout(btn_line)
         layout.addWidget(prog_box)
 
         layout.addStretch()
-        return tab
+        scroll.setWidget(tab)
+        return scroll
 
     def _build_dubbing_tab(self) -> QWidget:
         tab = QWidget()
@@ -949,7 +1181,7 @@ class MainWindow(QMainWindow):
         file_layout.addWidget(browse_out_btn, 1, 2)
 
         self.dub_meta_label = QLabel("Chưa chọn video")
-        self.dub_meta_label.setStyleSheet("color: #71717a; font-family: monospace; font-size: 11px;")
+        self.dub_meta_label.setStyleSheet("color: #71717a; font-family: monospace; font-size: 8.5pt;")
         file_layout.addWidget(self.dub_meta_label, 2, 1, 1, 2)
         layout.addWidget(file_box)
 
@@ -1560,37 +1792,286 @@ class MainWindow(QMainWindow):
             os.startfile(folder)
 
     # ================= SUBTITLE EVENT HANDLERS =================
-    def _browse_sub_input(self):
-        file, _ = QFileDialog.getOpenFileName(
-            self, "Chọn Video Cần Tạo Phụ Đề", "", "Video Files (*.mp4 *.mkv *.avi *.mov *.webm)"
-        )
-        if file:
-            self.sub_input_edit.setText(file)
-            try:
-                self.sub_meta = get_video_metadata(file)
-                self.sub_meta_label.setText(
-                    f"Gốc: {self.sub_meta.width}x{self.sub_meta.height} • Audio: {'Có' if self.sub_meta.has_audio else 'Không'} • {self.sub_meta.duration_sec:.1f}s"
-                )
-                p = Path(file)
-                default_out = str(p.parent / f"{p.stem}_sub{p.suffix}")
-                self.sub_output_edit.setText(default_out)
-            except Exception as e:
-                self.sub_meta_label.setText(f"Lỗi đọc metadata: {e}")
+    _SUB_STATUS_LABELS = {
+        "pending": ("Chờ xử lý", "#a1a1aa"),
+        "running": ("Đang chạy...", "#3b82f6"),
+        "done": ("Hoàn tất", "#10b981"),
+        "skipped": ("Đã bỏ qua", "#f59e0b"),
+        "cancelled": ("Đã hủy", "#f59e0b"),
+        "failed": ("Lỗi", "#ef4444"),
+    }
 
-    def _browse_sub_output(self):
-        file, _ = QFileDialog.getSaveFileName(
-            self, "Lưu Video Phụ Đề", self.sub_output_edit.text() or "", "MP4 Video (*.mp4)"
+    def _add_sub_videos(
+        self,
+        paths: list[str | Path],
+        *,
+        base_input_dir: Optional[Path] = None,
+        preserve_subdirs: bool = False,
+    ) -> int:
+        existing_resolved = {it.input_path.resolve() for it in self.sub_queue_items}
+        out_dir_text = self.sub_out_dir_edit.text().strip() or None
+        new_worker_items: list[dict] = []
+        added = 0
+
+        for raw in paths:
+            p = Path(raw)
+            if not p.is_file():
+                continue
+            resolved = p.resolve()
+            if resolved in existing_resolved:
+                continue
+            existing_resolved.add(resolved)
+
+            out_path = build_sub_output_path(
+                p,
+                output_dir=out_dir_text,
+                base_input_dir=base_input_dir,
+                preserve_subdirs=preserve_subdirs,
+            )
+            item_id = self._sub_next_item_id
+            self._sub_next_item_id += 1
+            q_item = SubtitleQueueItem(
+                item_id=item_id,
+                input_path=p,
+                output_path=out_path,
+                out_dir=out_path.parent,
+                base_input_dir=base_input_dir,
+                preserve_subdirs=preserve_subdirs,
+                status="pending",
+            )
+            self.sub_queue_items.append(q_item)
+
+            row = self.sub_queue_table.rowCount()
+            self.sub_queue_table.insertRow(row)
+
+            in_cell = QTableWidgetItem(p.name)
+            in_cell.setData(Qt.ItemDataRole.UserRole, item_id)
+            in_cell.setToolTip(str(p))
+
+            out_cell = QTableWidgetItem(out_path.name)
+            out_cell.setToolTip(str(out_path))
+
+            label, color_hex = self._SUB_STATUS_LABELS["pending"]
+            st_cell = QTableWidgetItem(label)
+            st_cell.setForeground(QColor(color_hex))
+
+            self.sub_queue_table.setItem(row, 0, in_cell)
+            self.sub_queue_table.setItem(row, 1, out_cell)
+            self.sub_queue_table.setItem(row, 2, st_cell)
+
+            new_worker_items.append({
+                "item_id": item_id,
+                "input_path": str(p),
+                "output_path": str(out_path),
+                "out_dir": str(out_path.parent),
+                "status": "pending",
+            })
+            added += 1
+
+        if added > 0 and self.sub_worker is not None and self.sub_worker.isRunning():
+            self.sub_worker.enqueue_items(new_worker_items)
+
+        self._update_sub_queue_summary()
+        return added
+
+    def _add_sub_folder(
+        self,
+        folder: str | Path,
+        *,
+        recursive: Optional[bool] = None,
+    ) -> int:
+        folder_path = Path(folder)
+        use_recursive = self.sub_recursive_chk.isChecked() if recursive is None else recursive
+        videos = discover_videos_in_folder(
+            folder_path,
+            recursive=use_recursive,
+            skip_subbed=True,
         )
-        if file:
-            self.sub_output_edit.setText(file)
+        self.sub_last_folder = folder_path
+        added = self._add_sub_videos(
+            videos,
+            base_input_dir=folder_path,
+            preserve_subdirs=use_recursive,
+        )
+        self.log_box.append(
+            f"[Hàng đợi phụ đề] Quét thư mục '{folder_path}': tìm thấy {len(videos)} video hợp lệ, đã thêm {added} video mới."
+        )
+        return added
+
+    def _browse_sub_folder(self):
+        start_dir = str(self.sub_last_folder) if self.sub_last_folder else ""
+        folder = QFileDialog.getExistingDirectory(self, "Chọn Thư Mục Video Đầu Vào", start_dir)
+        if not folder:
+            return
+        try:
+            added = self._add_sub_folder(folder)
+            if added == 0:
+                QMessageBox.information(
+                    self,
+                    "Hàng đợi phụ đề",
+                    "Không có video mới nào để thêm từ thư mục đã chọn (các file *_sub.mp4 đã được tự động bỏ qua hoặc đã có trong hàng đợi).",
+                )
+        except Exception as e:
+            QMessageBox.warning(self, "Lỗi quét thư mục", str(e))
+
+    def _browse_sub_files(self):
+        start_dir = str(self.sub_last_folder) if self.sub_last_folder else ""
+        files, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Chọn Một Hoặc Nhiều Video Cần Tạo Phụ Đề",
+            start_dir,
+            "Video Files (*.mp4 *.mkv *.avi *.mov *.webm *.m4v *.ts *.flv)",
+        )
+        if files:
+            self.sub_last_folder = Path(files[0]).parent
+            added = self._add_sub_videos(files)
+            self.log_box.append(f"[Hàng đợi phụ đề] Đã thêm {added} video vào hàng đợi.")
+
+    def _browse_sub_output_dir(self):
+        current = self.sub_out_dir_edit.text().strip() or (str(self.sub_last_folder) if self.sub_last_folder else "")
+        folder = QFileDialog.getExistingDirectory(self, "Chọn Thư Mục Lưu Video Phụ Đề", current)
+        if folder:
+            self.sub_out_dir_edit.setText(folder)
+
+    def _refresh_sub_queue_output_paths(self):
+        if self.sub_worker is not None and self.sub_worker.isRunning():
+            return
+        out_dir_text = self.sub_out_dir_edit.text().strip() or None
+        for q_item in self.sub_queue_items:
+            if q_item.status != "pending":
+                continue
+            new_out = build_sub_output_path(
+                q_item.input_path,
+                output_dir=out_dir_text,
+                base_input_dir=q_item.base_input_dir,
+                preserve_subdirs=q_item.preserve_subdirs,
+            )
+            q_item.output_path = new_out
+            q_item.out_dir = new_out.parent
+            row = self._find_sub_row_by_id(q_item.item_id)
+            if row >= 0:
+                out_cell = self.sub_queue_table.item(row, 1)
+                if out_cell is not None:
+                    out_cell.setText(new_out.name)
+                    out_cell.setToolTip(str(new_out))
+
+    def _find_sub_row_by_id(self, item_id: int) -> int:
+        for row in range(self.sub_queue_table.rowCount()):
+            cell = self.sub_queue_table.item(row, 0)
+            if cell is not None and cell.data(Qt.ItemDataRole.UserRole) == item_id:
+                return row
+        return -1
+
+    def _update_sub_queue_summary(self):
+        total = len(self.sub_queue_items)
+        pending = sum(1 for it in self.sub_queue_items if it.status == "pending")
+        running = sum(1 for it in self.sub_queue_items if it.status == "running")
+        done = sum(1 for it in self.sub_queue_items if it.status == "done")
+        skipped = sum(1 for it in self.sub_queue_items if it.status == "skipped")
+        failed = sum(1 for it in self.sub_queue_items if it.status == "failed")
+        parts = [f"Hàng đợi: {total} video"]
+        if running:
+            parts.append(f"Đang chạy: {running}")
+        if pending:
+            parts.append(f"Chờ: {pending}")
+        if done:
+            parts.append(f"Xong: {done}")
+        if skipped:
+            parts.append(f"Bỏ qua: {skipped}")
+        if failed:
+            parts.append(f"Lỗi: {failed}")
+        self.sub_queue_summary_label.setText(" • ".join(parts))
+
+    def _update_sub_row_status(self, item_id: int, status: str, text: Optional[str] = None):
+        for q_item in self.sub_queue_items:
+            if q_item.item_id == item_id:
+                q_item.status = status
+                if text:
+                    q_item.message = text
+                break
+        default_label, color_hex = self._SUB_STATUS_LABELS.get(status, (status, "#a1a1aa"))
+        display_text = text or default_label
+        row = self._find_sub_row_by_id(item_id)
+        if row >= 0:
+            st_cell = self.sub_queue_table.item(row, 2)
+            if st_cell is not None:
+                st_cell.setText(display_text)
+                st_cell.setToolTip(display_text)
+                st_cell.setForeground(QColor(color_hex))
+        self._update_sub_queue_summary()
+
+    def _remove_selected_sub_items(self):
+        selected_rows = sorted({idx.row() for idx in self.sub_queue_table.selectedIndexes()}, reverse=True)
+        if not selected_rows:
+            return
+        worker_running = self.sub_worker is not None and self.sub_worker.isRunning()
+        removed_ids: set[int] = set()
+        for row in selected_rows:
+            cell = self.sub_queue_table.item(row, 0)
+            if cell is None:
+                continue
+            item_id = int(cell.data(Qt.ItemDataRole.UserRole))
+            q_item = next((it for it in self.sub_queue_items if it.item_id == item_id), None)
+            if q_item is not None and q_item.status == "running":
+                continue
+            if worker_running and self.sub_worker is not None:
+                if q_item is not None and q_item.status == "pending" and not self.sub_worker.remove_item(item_id):
+                    continue
+            self.sub_queue_table.removeRow(row)
+            removed_ids.add(item_id)
+        if removed_ids:
+            self.sub_queue_items = [it for it in self.sub_queue_items if it.item_id not in removed_ids]
+            self._update_sub_queue_summary()
+
+    def _clear_done_sub_items(self):
+        removable_statuses = {"done", "skipped", "cancelled", "failed"}
+        removed_ids = {it.item_id for it in self.sub_queue_items if it.status in removable_statuses}
+        if not removed_ids:
+            return
+        for row in range(self.sub_queue_table.rowCount() - 1, -1, -1):
+            cell = self.sub_queue_table.item(row, 0)
+            if cell is not None and int(cell.data(Qt.ItemDataRole.UserRole)) in removed_ids:
+                self.sub_queue_table.removeRow(row)
+        self.sub_queue_items = [it for it in self.sub_queue_items if it.item_id not in removed_ids]
+        self._update_sub_queue_summary()
+
+    def _clear_all_sub_items(self):
+        if self.sub_worker is not None and self.sub_worker.isRunning():
+            QMessageBox.information(
+                self,
+                "Đang chạy",
+                "Không thể xóa hết khi hàng đợi đang chạy. Hãy bấm Hủy hoặc dùng 'Xóa chọn' cho các mục đang chờ.",
+            )
+            return
+        self.sub_queue_items.clear()
+        self.sub_queue_table.setRowCount(0)
+        self._update_sub_queue_summary()
 
     def _start_subtitle(self):
-        in_file = self.sub_input_edit.text().strip()
-        out_file = self.sub_output_edit.text().strip()
-
-        if not in_file or not os.path.exists(in_file):
-            QMessageBox.warning(self, "Lỗi", "Vui lòng chọn video đầu vào hợp lệ.")
+        if not self.sub_queue_items:
+            QMessageBox.warning(
+                self,
+                "Hàng đợi trống",
+                "Vui lòng chọn thư mục vào hoặc thêm ít nhất một video cần tạo phụ đề.",
+            )
             return
+
+        pending_items = [it for it in self.sub_queue_items if it.status == "pending"]
+        if not pending_items:
+            retry_items = [it for it in self.sub_queue_items if it.status in ("failed", "cancelled")]
+            if retry_items:
+                for it in retry_items:
+                    self._update_sub_row_status(it.item_id, "pending", "Chờ xử lý")
+                pending_items = retry_items
+            else:
+                QMessageBox.information(
+                    self,
+                    "Hàng đợi đã xử lý",
+                    "Tất cả video trong hàng đợi đã hoàn tất hoặc được bỏ qua. Hãy thêm video mới hoặc xóa hàng đợi.",
+                )
+                return
+
+        self._refresh_sub_queue_output_paths()
 
         api_key = self.sub_api_key_edit.text().strip()
         if api_key:
@@ -1606,6 +2087,10 @@ class MainWindow(QMainWindow):
             cfg.asr.language = lang_text.split()[0].strip()
 
         cfg.asr.model = self.sub_whisper_combo.currentText().split()[0].strip()
+        mode_token = self.sub_audio_mode_combo.currentText().split()[0].strip().lower()
+        if mode_token in ("off", "soft", "speech", "music"):
+            cfg.asr.audio_mode = mode_token
+        cfg.asr.word_timestamps = self.sub_word_ts_chk.isChecked()
         cfg.translate.model = self.sub_gemini_combo.currentText().split()[0].strip()
         cfg.translate.context_note = self.sub_context_edit.text().strip()
         cfg.burn_in = self.sub_burn_chk.isChecked()
@@ -1613,58 +2098,104 @@ class MainWindow(QMainWindow):
         if self.sub_font_edit.text().strip():
             cfg.burn.font_name = self.sub_font_edit.text().strip()
 
-        out_dir = str(Path(out_file).parent if out_file else Path(in_file).parent)
-        cfg.translate.cache_dir = str(Path(out_dir) / "sub_cache")
+        worker_items = [
+            {
+                "item_id": it.item_id,
+                "input_path": str(it.input_path),
+                "output_path": str(it.output_path),
+                "out_dir": str(it.out_dir),
+                "status": "pending",
+            }
+            for it in pending_items
+        ]
 
         self.sub_start_btn.setEnabled(False)
+        self.sub_out_dir_edit.setEnabled(False)
         self.sub_cancel_btn.setEnabled(True)
-        self.status_badge.setText("Đang tạo phụ đề")
+        self.sub_progress_bar.setValue(0)
+        self.sub_prog_text.setText(f"Đang khởi chạy hàng đợi ({len(worker_items)} video)...")
+        self.status_badge.setText("Đang chạy hàng đợi phụ đề")
         self.status_badge.setStyleSheet("color: #3b82f6; font-weight: 500;")
 
-        self.sub_worker = SubtitleWorker(config=cfg, input_path=in_file, output_path=out_file, out_dir=out_dir)
-        self.sub_worker.progress_sig.connect(self._on_sub_worker_progress)
+        self.sub_worker = SubtitleWorker(
+            config=cfg,
+            items=worker_items,
+            skip_existing=self.sub_skip_existing_chk.isChecked(),
+        )
+        self.sub_worker.item_status_sig.connect(self._on_sub_item_status)
+        self.sub_worker.item_progress_sig.connect(self._on_sub_item_progress)
+        self.sub_worker.item_finished_sig.connect(self._on_sub_item_finished)
         self.sub_worker.log_sig.connect(self.log_box.append)
-        self.sub_worker.finished_sig.connect(self._on_sub_worker_finished)
+        self.sub_worker.queue_finished_sig.connect(self._on_sub_queue_finished)
         self.sub_worker.start()
 
-    def _on_sub_worker_progress(self, step: str, frac: float):
+    def _on_sub_item_status(self, item_id: int, status: str, text: str):
+        self._update_sub_row_status(item_id, status, text)
+
+    def _on_sub_item_progress(self, item_id: int, step: str, frac: float, pos: int, total: int):
         step_names = {
             "audio": ("Tách âm thanh", 15),
-            "asr": ("Nhận dạng giọng nói Whisper", 45),
-            "normalize": ("Chuẩn hóa mốc thời gian", 55),
-            "translate": ("Dịch tiếng Việt Gemini", 80),
-            "srt": ("Xuất tệp phụ đề SRT", 85),
-            "burn": ("Ghép cứng video (FFmpeg libass)", 95),
+            "asr": ("Nhận dạng Whisper", 45),
+            "normalize": ("Chuẩn hóa mốc", 55),
+            "translate": ("Dịch Gemini", 80),
+            "srt": ("Xuất SRT", 85),
+            "burn": ("Ghép FFmpeg", 95),
         }
         name, pct = step_names.get(step, (step, int(frac * 100)))
-        self.sub_progress_bar.setValue(pct)
-        self.sub_prog_text.setText(f"Tiến độ ({name}): {pct}%")
+        overall_pct = int((((pos - 1) + (pct / 100.0)) / max(total, 1)) * 100)
+        self.sub_progress_bar.setValue(min(100, max(0, overall_pct)))
+        self.sub_prog_text.setText(f"Video {pos}/{total} • {name}: {pct}%")
+        self._update_sub_row_status(item_id, "running", f"{name} ({pct}%)")
 
-    def _on_sub_worker_finished(self, success: bool, rep, message: str):
+    def _on_sub_item_finished(self, item_id: int, status: str, rep, message: str):
+        self._update_sub_row_status(item_id, status, message)
+        if status == "done" and rep and getattr(rep, "outputs", None):
+            for k, v in rep.outputs.items():
+                self.log_box.append(f"  -> {k}: {v}")
+
+    def _on_sub_queue_finished(self, summary: dict):
         self.sub_start_btn.setEnabled(True)
+        self.sub_out_dir_edit.setEnabled(True)
         self.sub_cancel_btn.setEnabled(False)
         self.status_badge.setText("Sẵn sàng")
         self.status_badge.setStyleSheet("color: #10b981; font-weight: 500;")
-        self.sub_progress_bar.setValue(100 if success else 0)
 
-        if success:
-            self.log_box.append(f"[Phụ đề thành công] {message}")
-            if rep and getattr(rep, "outputs", None):
-                for k, v in rep.outputs.items():
-                    self.log_box.append(f"  -> {k}: {v}")
-            QMessageBox.information(self, "Thành công", message)
+        done = summary.get("done", 0)
+        skipped = summary.get("skipped", 0)
+        failed = summary.get("failed", 0)
+        was_cancelled = summary.get("was_cancelled", False)
+
+        if was_cancelled:
+            self.sub_prog_text.setText(f"Đã hủy hàng đợi (Xong: {done}, Bỏ qua: {skipped}, Lỗi: {failed})")
+            self.log_box.append(f"[Hàng đợi phụ đề] Đã dừng theo yêu cầu. Xong={done}, Bỏ qua={skipped}, Lỗi={failed}.")
         else:
-            self.log_box.append(f"[Phụ đề lỗi] {message}")
-            QMessageBox.critical(self, "Lỗi tạo phụ đề", message)
+            self.sub_progress_bar.setValue(100)
+            self.sub_prog_text.setText(f"Hoàn tất hàng đợi (Xong: {done}, Bỏ qua: {skipped}, Lỗi: {failed})")
+            msg = f"Xử lý hàng đợi phụ đề hoàn tất!\n• Thành công: {done}\n• Bỏ qua (_sub đã có): {skipped}\n• Lỗi: {failed}"
+            self.log_box.append(f"[Hàng đợi phụ đề] {msg.replace(chr(10), ' ')}")
+            if failed > 0:
+                QMessageBox.warning(self, "Hàng đợi hoàn tất (có lỗi)", msg)
+            else:
+                QMessageBox.information(self, "Hoàn tất", msg)
 
     def _cancel_subtitle(self):
         if self.sub_worker:
             self.sub_worker.cancel()
-            self.log_box.append("[Hệ thống] Đang yêu cầu hủy tiến trình phụ đề...")
+            self.log_box.append("[Hệ thống] Đang yêu cầu hủy hàng đợi phụ đề...")
 
     def _open_sub_folder(self):
-        out_file = self.sub_output_edit.text().strip()
-        folder = Path(out_file).parent if out_file else Path.cwd()
+        out_dir_text = self.sub_out_dir_edit.text().strip()
+        folder: Optional[Path] = Path(out_dir_text) if out_dir_text else None
+        if folder is None or not folder.exists():
+            done_item = next((it for it in reversed(self.sub_queue_items) if it.status == "done"), None)
+            if done_item is not None and done_item.out_dir.exists():
+                folder = done_item.out_dir
+            elif self.sub_queue_items and self.sub_queue_items[0].out_dir.exists():
+                folder = self.sub_queue_items[0].out_dir
+            elif self.sub_last_folder and self.sub_last_folder.exists():
+                folder = self.sub_last_folder
+            else:
+                folder = Path.cwd()
         if folder.exists():
             os.startfile(folder)
 
@@ -2180,6 +2711,7 @@ class MainWindow(QMainWindow):
 
 def main():
     app = QApplication(sys.argv)
+    app.setFont(QFont("Segoe UI", 10))
     window = MainWindow()
     window.show()
     sys.exit(app.exec())

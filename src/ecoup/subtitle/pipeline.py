@@ -7,11 +7,11 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from .asr import AsrBackend, FasterWhisperBackend
-from .audio import NoAudioError, extract_audio
+from .audio import NoAudioError, extract_audio, probe_audio_sync_gaps
 from .burn import burn_subtitles, make_ass_for_video
 from .config import SubtitleConfig
 from .report import SubtitleReport
-from .segments import Segment, TranslatedSegment, normalize_segments
+from .segments import Segment, TranslatedSegment, normalize_segments, snap_segments_to_speech_onset
 from .srt import read_srt, segments_to_cues, translated_to_cues, write_srt
 from .translate.base import TranslatorBackend
 
@@ -107,6 +107,7 @@ class SubtitlePipeline:
 
         # 3. normalise + write original SRT
         segs = normalize_segments(res.segments, cfg.segment)
+        segs = snap_segments_to_speech_onset(segs, wav, cfg.segment)
         for s in segs:
             if not s.language:
                 s.language = res.language
@@ -164,6 +165,16 @@ class SubtitlePipeline:
             self._progress("audio", 0.0)
             t = time.time()
             try:
+                sync_info = probe_audio_sync_gaps(video)
+                if sync_info.get("source_av_mismatch_s", 0.0) > 5.0:
+                    rep.warnings.append(
+                        f"Source video already has mismatched video ({sync_info['video_duration']}s) "
+                        f"vs audio ({sync_info['audio_duration']}s) durations (~{sync_info['source_av_mismatch_s']}s); "
+                        "audio-video sync cannot be fully preserved on a corrupted source file."
+                    )
+            except Exception:
+                pass
+            try:
                 if cfg.asr.use_demucs:
                     try:
                         from .audio import extract_vocals
@@ -202,6 +213,7 @@ class SubtitlePipeline:
 
             # 3. normalise + original SRT
             segs = normalize_segments(res.segments, cfg.segment)
+            segs = snap_segments_to_speech_onset(segs, wav, cfg.segment)
             # FIX H4: Preserve individual segment language instead of overwriting all
             for s in segs:
                 if not s.language:
@@ -271,7 +283,7 @@ class SubtitlePipeline:
             if self._cancelled:
                 break
             batch = segs[i : i + tc.batch_size]
-            before = segs[max(0, i - tc.context_segments) : i]
+            before = out[max(0, i - tc.context_segments) : i]
             after = segs[i + len(batch) : i + len(batch) + tc.context_segments]
             part = translator.translate(batch, before, after, language)
             if len(part) != len(batch):

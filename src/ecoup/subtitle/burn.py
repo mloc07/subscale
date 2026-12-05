@@ -9,9 +9,32 @@ import tempfile
 from pathlib import Path
 from typing import Optional
 
-from .audio import video_info
+from .audio import probe_audio_sync_gaps, video_info
 from .config import BurnConfig
 from .srt import build_ass
+
+
+_VIDEO_SYNC_CACHE: dict[str, list[str]] = {}
+
+
+def _video_sync_args(ffmpeg: str) -> list[str]:
+    """Preserve per-frame VFR timestamps so variable-framerate streams never speed up vs audio."""
+    cached = _VIDEO_SYNC_CACHE.get(ffmpeg)
+    if cached is not None:
+        return list(cached)
+    args = ["-vsync", "2"]
+    try:
+        res = subprocess.run(
+            [ffmpeg, "-hide_banner", "-h", "full"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, timeout=10,
+        )
+        combined = (res.stdout or "") + "\n" + (res.stderr or "")
+        if "fps_mode" in combined:
+            args = ["-fps_mode", "vfr"]
+    except Exception:
+        pass
+    _VIDEO_SYNC_CACHE[ffmpeg] = args
+    return list(args)
 
 
 def escape_filter_value(value: str) -> str:
@@ -57,6 +80,17 @@ def burn_subtitles(
         raise RuntimeError("ffmpeg not found in PATH.")
     video, ass_path, output = Path(video).resolve(), Path(ass_path).resolve(), Path(output).resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
+    sync_info = {}
+    try:
+        sync_info = probe_audio_sync_gaps(video)
+    except Exception:
+        sync_info = {}
+
+    if sync_info.get("has_audio_gaps"):
+        audio_args = ["-af", "aresample=async=1:first_pts=0", "-c:a", "aac", "-b:a", "192k"]
+    else:
+        audio_args = ["-c:a", "copy"]
+
     with tempfile.TemporaryDirectory(prefix="ecoup_sub_") as tmp:
         safe_ass = Path(tmp) / "subs.ass"
         shutil.copyfile(ass_path, safe_ass)
@@ -65,10 +99,11 @@ def burn_subtitles(
             vf += ":fontsdir=" + escape_filter_value(str(Path(fonts_dir).resolve()))
         cmd = [
             ffmpeg, "-y", "-v", "error", "-i", str(video), "-vf", vf,
-            *_video_args(encode), "-c:a", "copy", "-map", "0:v:0", "-map", "0:a?", "-movflags", "+faststart",
+            *_video_sync_args(ffmpeg), *_video_args(encode), *audio_args,
+            "-map", "0:v:0", "-map", "0:a?", "-movflags", "+faststart",
             str(output),
         ]
-        res = subprocess.run(cmd, cwd=tmp, capture_output=True, text=True, check=False, timeout=timeout)
+        res = subprocess.run(cmd, cwd=tmp, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, timeout=timeout)
     if res.returncode != 0 or not output.exists():
         raise RuntimeError(f"FFmpeg subtitle burn-in failed: {res.stderr.strip()[-600:]}")
     return output
@@ -87,11 +122,11 @@ def check_libass_and_fonts(font_name: str = "Noto Sans") -> dict:
     if not ffmpeg:
         return out
     out["ffmpeg"] = True
-    res = subprocess.run([ffmpeg, "-hide_banner", "-filters"], capture_output=True, text=True, check=False)
+    res = subprocess.run([ffmpeg, "-hide_banner", "-filters"], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
     out["libass"] = bool(re.search(r"\bsubtitles\b", res.stdout)) and bool(re.search(r"\bass\b", res.stdout))
     fc = shutil.which("fc-list")
     if fc:
-        r = subprocess.run([fc, f":family={font_name}", "family"], capture_output=True, text=True, check=False)
+        r = subprocess.run([fc, f":family={font_name}", "family"], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
         out["font_found"] = bool(r.stdout.strip())
     else:  # Windows: rely on common fonts present
         out["font_found"] = any(Path(p).exists() for p in (r"C:\Windows\Fonts\arial.ttf", r"C:\Windows\Fonts\segoeui.ttf"))

@@ -43,7 +43,7 @@ def apply_pitch_shift(audio: np.ndarray, sr: int, semitones: float) -> np.ndarra
         tempo_filter = f"asetrate={new_sr},atempo={tempo:.4f},aresample={sr}"
 
         cmd = [ffmpeg, "-y", "-v", "error", "-i", in_p, "-af", tempo_filter, "-vn", "-c:a", "pcm_s16le", out_p]
-        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
         if res.returncode == 0 and os.path.exists(out_p):
             with wave.open(out_p, "rb") as wf:
                 raw = wf.readframes(wf.getnframes())
@@ -566,7 +566,7 @@ def export_audio_mp3(
             "-b:a", bitrate,
             str(out_path),
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
         if res.returncode != 0 or not out_path.exists() or out_path.stat().st_size == 0:
             raise RuntimeError(f"FFmpeg MP3 export failed: {res.stderr.strip()[:300]}")
         return out_path

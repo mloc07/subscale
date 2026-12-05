@@ -10,14 +10,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from ecoup.subtitle.asr import AsrResult
+from ecoup.subtitle.asr import AsrResult, _resolve_compute_type
 from ecoup.subtitle.burn import escape_filter_value
-from ecoup.subtitle.config import BurnConfig, SegmentConfig, SubtitleConfig, TranslateConfig
+from ecoup.subtitle.config import AsrConfig, BurnConfig, SegmentConfig, SubtitleConfig, TranslateConfig
 from ecoup.subtitle.pipeline import SubtitlePipeline
-from ecoup.subtitle.segments import Segment, TranslatedSegment, normalize_segments, wrap_lines
+from ecoup.subtitle.segments import Segment, TranslatedSegment, WordTiming, normalize_segments, regroup_segment_by_words, wrap_lines
 from ecoup.subtitle.srt import build_ass, format_ts, parse_ts, read_srt, validate_timeline, write_srt
 from ecoup.subtitle.translate.gemini import (
-    BlockedError, CountMismatchError, GeminiTranslator, RetryableError, TranslationError,
+    BlockedError, CountMismatchError, GeminiTranslator, ModelNotFoundError, RetryableError, TranslationError,
 )
 
 HAVE_FFMPEG = shutil.which("ffmpeg") is not None and shutil.which("ffprobe") is not None
@@ -421,6 +421,531 @@ def test_pipeline_demucs_fallback_on_failure(tiny_video, tmp_path, monkeypatch):
     assert rep.demucs_applied is False
     assert any("Demucs vocal separation warning" in w for w in rep.warnings)
     assert rep.cues == 1
+
+
+def test_word_regroup_splits_across_pause_and_punctuation():
+    cfg = SegmentConfig(max_duration=5.0, max_word_gap=0.7, lead_in=0.0)
+    # Simulates ASMR / Talkshow segment spanning a long pause between words
+    words = [
+        WordTiming(1.0, 1.4, "Hello"),
+        WordTiming(1.45, 1.9, "everyone."),
+        WordTiming(4.5, 4.9, "Look"),
+        WordTiming(4.95, 5.4, "over"),
+        WordTiming(5.45, 5.9, "here"),
+    ]
+    seg = Segment(start=1.0, end=8.5, text="Hello everyone. Look over here", language="en", words=words)
+    out = normalize_segments([seg], cfg)
+    assert len(out) == 2
+    assert out[0].text == "Hello everyone."
+    assert out[0].start == 1.0 and out[0].end <= 2.3  # bounded by max_tail_extend=0.4
+    assert out[1].text == "Look over here"
+    assert out[1].start == 4.5 and out[1].end <= 6.3
+    validate_timeline([(s.start, s.end) for s in out])
+
+
+def test_word_regroup_clamps_anomalous_single_word_silence():
+    cfg = SegmentConfig(max_duration=5.0, max_word_duration=2.0, max_tail_extend=0.4)
+    # Whisper attached 10s of leading silence to "Now" and 6s of trailing silence to "go."
+    words = [
+        WordTiming(10.0, 20.5, " Now"),
+        WordTiming(20.55, 21.0, " let's"),
+        WordTiming(21.05, 27.5, " go."),
+    ]
+    seg = Segment(start=10.0, end=27.5, text="Now let's go.", language="en", words=words)
+    out = regroup_segment_by_words(seg, cfg)
+    assert len(out) == 1
+    assert out[0].text == "Now let's go."
+    assert out[0].start >= 18.0
+    assert out[0].end <= 23.2
+
+
+def test_normalize_caps_tail_extension_with_max_tail_extend():
+    cfg = SegmentConfig(min_duration=0.8, max_duration=5.0, max_chars_per_second=5.0, max_tail_extend=0.4)
+    # 20 chars -> reading speed need = 4.0s, but raw segment is only 1.5s; must not stretch 2.5s into silence
+    seg = Segment(start=1.0, end=2.5, text="Short spoken phrase.")
+    out = normalize_segments([seg], cfg)
+    assert len(out) == 1
+    assert out[0].end <= 2.91
+
+
+def test_asr_config_defaults_and_low_vram_compute_type(monkeypatch):
+    import sys
+
+    cfg = AsrConfig()
+    assert cfg.audio_mode == "off"
+    assert cfg.word_timestamps is True
+    AsrConfig(audio_mode="soft").validate()
+    with pytest.raises(ValueError):
+        AsrConfig(audio_mode="invalid").validate()
+
+    fake_cuda = SimpleNamespace(
+        is_available=lambda: True,
+        mem_get_info=lambda: (3 * 1024**3, 4 * 1024**3),
+    )
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=fake_cuda))
+    assert _resolve_compute_type("cuda", "auto", "large-v3") == "int8_float16"
+    assert _resolve_compute_type("cuda", "auto", "base") == "float16"
+
+    fake_cuda.mem_get_info = lambda: (14 * 1024**3, 15 * 1024**3)
+    assert _resolve_compute_type("cuda", "auto", "large-v3") == "float16"
+    assert _resolve_compute_type("cuda", "float16", "large-v3") == "float16"
+
+    # Without PyTorch installed, _resolve_compute_type falls back to _gpu_total_gb (nvidia-smi)
+    import ecoup.subtitle.asr as asr_mod
+    monkeypatch.setitem(sys.modules, "torch", None)
+    monkeypatch.setattr(asr_mod, "_gpu_total_gb", lambda: 4.0)
+    assert _resolve_compute_type("cuda", "auto", "large-v3") == "int8_float16"
+    monkeypatch.setattr(asr_mod, "_gpu_total_gb", lambda: 15.0)
+    assert _resolve_compute_type("cuda", "auto", "large-v3") == "float16"
+
+
+def test_translate_404_skips_to_fallback_and_reports_all_errors(tmp_path):
+    default_tcfg = TranslateConfig()
+    assert "gemini-2.5-flash-lite" not in default_tcfg.fallback_models
+
+    # 1. Primary 404 -> immediately switches to fallback without retry sleep
+    cfg = TranslateConfig(model="bad-model", fallback_models=["good-model"], max_retries=2, cache_dir=str(tmp_path))
+    sleeps: list[float] = []
+    tr = GeminiTranslator(cfg, client=object(), sleep=sleeps.append)
+
+    def fake_ok(batch, before, after, lang):
+        if tr._model == "bad-model":
+            raise ModelNotFoundError("404 NOT_FOUND")
+        return [f"vi {s.text}" for s in batch]
+
+    tr._call_api = fake_ok
+    out = tr.translate(_segs(2))
+    assert [o.text for o in out] == ["vi line 0", "vi line 1"]
+    assert sleeps == [] and tr.stats["model_switches"] == 1
+
+    # 2. Primary 503 + fallback 404 -> final error includes BOTH models' errors
+    cfg2 = TranslateConfig(model="primary-m", fallback_models=["old-m"], max_retries=0, cache_dir=str(tmp_path))
+    tr2 = GeminiTranslator(cfg2, client=object(), sleep=lambda _: None)
+
+    def fake_both(batch, before, after, lang):
+        if tr2._model == "primary-m":
+            raise RetryableError("503 UNAVAILABLE")
+        raise ModelNotFoundError("404 deprecated")
+
+    tr2._call_api = fake_both
+    with pytest.raises(TranslationError) as ei:
+        tr2.translate(_segs(2))
+    msg = str(ei.value)
+    assert "primary-m: 503 UNAVAILABLE" in msg
+    assert "old-m: 404 deprecated" in msg
+
+
+def test_word_regroup_preserves_multichar_cjk_duration():
+    cfg = SegmentConfig(max_duration=5.0, max_word_duration=2.0)
+    words = [
+        WordTiming(10.0, 12.16, "插道具留白漿"),  # 6 CJK chars -> word_max = 2.7s, must NOT be chopped to 0.96s
+        WordTiming(14.0, 16.22, "珠光絲襪"),      # 4 CJK chars -> 2.22s <= 2.0? wait: 4*0.45=1.8 -> 2.0, clamped to ~1.4-2.0
+    ]
+    seg = Segment(start=10.0, end=16.22, text="插道具留白漿 珠光絲襪", language="zh", words=words)
+    out = regroup_segment_by_words(seg, cfg)
+    assert len(out) == 2
+    assert abs((out[0].end - out[0].start) - 2.16) < 1e-3
+    assert (out[1].end - out[1].start) >= 1.4
+    # Single-char CJK tokens must join without spaces
+    joined = regroup_segment_by_words(
+        Segment(0.0, 1.5, "我愛你", "zh", [WordTiming(0.0, 0.5, "我"), WordTiming(0.5, 1.0, "愛"), WordTiming(1.0, 1.5, "你")]),
+        cfg,
+    )
+    assert joined[0].text == "我愛你"
+
+
+def test_detect_language_from_speech_skips_silent_intro():
+    import numpy as np
+    from ecoup.subtitle.asr import _detect_language_from_speech
+
+    sr = 16000
+    # 35s silent intro + 30s active speech (sine wave)
+    audio = np.concatenate([
+        np.zeros(35 * sr, dtype=np.float32),
+        0.2 * np.sin(2 * np.pi * 220 * np.linspace(0, 30, 30 * sr, endpoint=False)).astype(np.float32),
+    ])
+
+    class FakeModel:
+        def detect_language(self, arr, vad_filter=False, **kw):
+            if vad_filter:
+                raise ValueError("empty vad")
+            # Active sample should have non-zero energy
+            if float(np.mean(arr ** 2)) > 1e-4:
+                return "zh", 0.93, []
+            return "nn", 0.40, []
+
+    lang, prob = _detect_language_from_speech(FakeModel(), audio, sr=sr)
+    assert lang == "zh" and prob == pytest.approx(0.93)
+
+
+def test_discover_videos_in_folder(tmp_path):
+    from ecoup.subtitle.queue import discover_videos_in_folder
+
+    root = tmp_path / "videos"
+    sub = root / "nested"
+    work = root / ".sub_work_clip1"
+    sub.mkdir(parents=True)
+    work.mkdir(parents=True)
+
+    v1 = root / "B_clip.mp4"
+    v2 = root / "a_clip.MKV"
+    v_sub = root / "a_clip_sub.mp4"
+    v_sub_upper = root / "B_clip_SUB.mkv"
+    txt = root / "notes.txt"
+    v_nested = sub / "deep.mov"
+    v_nested_sub = sub / "deep_sub.mp4"
+    v_work = work / "temp.mp4"
+
+    for p in (v1, v2, v_sub, v_sub_upper, txt, v_nested, v_nested_sub, v_work):
+        p.write_bytes(b"data")
+
+    non_rec = discover_videos_in_folder(root, recursive=False, skip_subbed=True)
+    assert [p.name for p in non_rec] == ["a_clip.MKV", "B_clip.mp4"]
+
+    rec = discover_videos_in_folder(root, recursive=True, skip_subbed=True)
+    assert [p.relative_to(root).as_posix() for p in rec] == [
+        "a_clip.MKV",
+        "B_clip.mp4",
+        "nested/deep.mov",
+    ]
+
+    with_subbed = discover_videos_in_folder(root, recursive=False, skip_subbed=False)
+    assert [p.name for p in with_subbed] == [
+        "a_clip.MKV",
+        "a_clip_sub.mp4",
+        "B_clip.mp4",
+        "B_clip_SUB.mkv",
+    ]
+
+
+def test_build_sub_output_path(tmp_path):
+    from ecoup.subtitle.queue import build_sub_output_path
+
+    base = tmp_path / "in_dir"
+    nested = base / "ep01"
+    vid = nested / "Tập 1 中文测试.mkv"
+
+    # Default: alongside original video with <stem>_sub.mp4
+    out_default = build_sub_output_path(vid)
+    assert out_default == nested / "Tập 1 中文测试_sub.mp4"
+
+    # Custom flat output_dir
+    custom_out = tmp_path / "out_dir"
+    out_flat = build_sub_output_path(vid, output_dir=custom_out)
+    assert out_flat == custom_out / "Tập 1 中文测试_sub.mp4"
+
+    # Custom output_dir preserving subdirs
+    out_pres = build_sub_output_path(
+        vid, output_dir=custom_out, base_input_dir=base, preserve_subdirs=True
+    )
+    assert out_pres == custom_out / "ep01" / "Tập 1 中文测试_sub.mp4"
+
+
+def test_cli_subtitle_folder_batch(tmp_path, monkeypatch, capsys):
+    import json
+    from ecoup import cli
+    from ecoup.subtitle.pipeline import SubtitlePipeline
+    from ecoup.subtitle.report import SubtitleReport
+
+    in_dir = tmp_path / "batch_in"
+    out_dir = tmp_path / "batch_out"
+    in_dir.mkdir()
+    (in_dir / "ep1.mp4").write_bytes(b"v1")
+    (in_dir / "ep2.mkv").write_bytes(b"v2")
+    (in_dir / "ep3.mov").write_bytes(b"v3")
+    (in_dir / "ep1_sub.mp4").write_bytes(b"already_sub")
+
+    calls: list[tuple[str, str, str]] = []
+
+    def fake_run(self, video, output=None, out_dir=None, custom_srt=None):
+        calls.append((str(video), str(output), str(out_dir)))
+        if Path(video).name == "ep2.mkv":
+            raise RuntimeError("simulated decode error")
+        rep = SubtitleReport(video=str(video))
+        rep.cues = 12
+        rep.outputs = {"video": str(output)}
+        return rep
+
+    monkeypatch.setattr(SubtitlePipeline, "run", fake_run)
+
+    rc = cli.main(["subtitle", "-i", str(in_dir), "--out-dir", str(out_dir)])
+    capsys.readouterr()  # capture output cleanly if needed
+    assert rc == 1  # ep2 failed, but ep1 and ep3 still ran
+    assert len(calls) == 3
+    assert [Path(c[0]).name for c in calls] == ["ep1.mp4", "ep2.mkv", "ep3.mov"]
+    assert [Path(c[1]) for c in calls] == [
+        out_dir / "ep1_sub.mp4",
+        out_dir / "ep2_sub.mp4",
+        out_dir / "ep3_sub.mp4",
+    ]
+
+
+def test_gui_subtitle_queue_folder_and_naming(tmp_path, monkeypatch):
+    import os
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PyQt6.QtWidgets import QApplication
+    from gui.main_window import MainWindow
+
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(MainWindow, "_init_hardware_info", lambda self: None)
+    monkeypatch.setattr(MainWindow, "_vc_refresh_bank_ui", lambda self: None)
+
+    folder = tmp_path / "gui_videos"
+    folder.mkdir()
+    (folder / "clip_one.mp4").write_bytes(b"a")
+    (folder / "clip_two.mkv").write_bytes(b"b")
+    (folder / "clip_one_sub.mp4").write_bytes(b"skip_me")
+
+    win = MainWindow()
+    try:
+        added = win._add_sub_folder(folder, recursive=False)
+        assert added == 2
+        assert win.sub_queue_table.rowCount() == 2
+        assert win.sub_queue_table.item(0, 1).text() == "clip_one_sub.mp4"
+        assert win.sub_queue_table.item(1, 1).text() == "clip_two_sub.mp4"
+        assert win.sub_queue_items[0].output_path == folder / "clip_one_sub.mp4"
+
+        # Adding the same folder again deduplicates
+        assert win._add_sub_folder(folder, recursive=False) == 0
+        assert win.sub_queue_table.rowCount() == 2
+
+        # Changing output dir updates pending output paths
+        custom_out = tmp_path / "custom_out"
+        win.sub_out_dir_edit.setText(str(custom_out))
+        assert win.sub_queue_items[0].output_path == custom_out / "clip_one_sub.mp4"
+        assert win.sub_queue_items[1].output_path == custom_out / "clip_two_sub.mp4"
+
+        # Clear all empties the queue
+        win._clear_all_sub_items()
+        assert win.sub_queue_table.rowCount() == 0
+        assert len(win.sub_queue_items) == 0
+    finally:
+        win.close()
+        win.deleteLater()
+        app.processEvents()
+
+
+def test_extract_audio_uses_aresample_async(tmp_path, monkeypatch):
+    import ecoup.subtitle.audio as audio_mod
+
+    vid = tmp_path / "live.mp4"
+    wav = tmp_path / "out.wav"
+    vid.write_bytes(b"v")
+    monkeypatch.setattr(audio_mod, "has_audio", lambda _: True)
+    monkeypatch.setattr(audio_mod.shutil, "which", lambda name: "ffmpeg")
+
+    seen_cmds: list[list[str]] = []
+
+    def fake_run(cmd, **kw):
+        seen_cmds.append(cmd)
+        wav.write_bytes(b"RIFF")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(audio_mod.subprocess, "run", fake_run)
+
+    # 1. Real PTS gaps matching video -> include aresample=async=1:first_pts=0
+    monkeypatch.setattr(audio_mod, "probe_audio_sync_gaps", lambda _: {"has_audio": True, "has_audio_gaps": True})
+    audio_mod.extract_audio(vid, wav)
+    assert "-af" in seen_cmds[-1]
+    assert seen_cmds[-1][seen_cmds[-1].index("-af") + 1] == "aresample=async=1:first_pts=0"
+
+    # 2. Clean or bogus-PTS stream -> omit -af so no artificial silence is injected
+    monkeypatch.setattr(audio_mod, "probe_audio_sync_gaps", lambda _: {"has_audio": True, "has_audio_gaps": False})
+    audio_mod.extract_audio(vid, wav)
+    assert "-af" not in seen_cmds[-1]
+
+
+def test_probe_audio_sync_gaps_distinguishes_real_gaps_vs_bogus_pts(monkeypatch):
+    import json
+    import ecoup.subtitle.audio as audio_mod
+
+    monkeypatch.setattr(audio_mod.shutil, "which", lambda name: "ffprobe")
+
+    def run_case(v_dur, a_dur, a_nb_frames, a_sr=48000, a_start=0.0):
+        payload = {
+            "streams": [
+                {"codec_type": "video", "codec_name": "h264", "duration": str(v_dur)},
+                {
+                    "codec_type": "audio",
+                    "codec_name": "aac",
+                    "duration": str(a_dur),
+                    "nb_frames": str(a_nb_frames),
+                    "sample_rate": str(a_sr),
+                    "start_time": str(a_start),
+                },
+            ]
+        }
+        monkeypatch.setattr(
+            audio_mod.subprocess,
+            "run",
+            lambda *a, **kw: SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr=""),
+        )
+        return audio_mod.probe_audio_sync_gaps("dummy.mp4")
+
+    # Case A: V=366.6s, A_pts=366.53s, A_raw~327.42s -> real dropout gaps aligned with V
+    res_a = run_case(366.60, 366.53, 15348, a_sr=48000)
+    assert res_a["has_audio_gaps"] is True
+    assert res_a["gap_seconds"] > 38.0
+
+    # Case B: V=3007.5s, A_pts=3017.56s, A_raw~3005.08s -> A_pts overshoots V while A_raw matches V (do NOT pad!)
+    res_b = run_case(3007.50, 3017.56, 129418, a_sr=44100)
+    assert res_b["has_audio_gaps"] is False
+
+    # Case C: Broken source V=218.0s vs A=743.55s (no gaps, huge A/V mismatch)
+    res_c = run_case(218.00, 743.55, 32022, a_sr=44100)
+    assert res_c["has_audio_gaps"] is False
+    assert res_c["source_av_mismatch_s"] > 500.0
+
+
+def test_burn_uses_vfr_and_reencodes_gapped_audio(tmp_path, monkeypatch):
+    import ecoup.subtitle.burn as burn_mod
+
+    vid = tmp_path / "vfr_live.mp4"
+    ass = tmp_path / "sub.ass"
+    out_clean = tmp_path / "clean_sub.mp4"
+    out_gapped = tmp_path / "gapped_sub.mp4"
+    vid.write_bytes(b"v")
+    ass.write_text("[Script Info]\nTitle: test\n", encoding="utf-8")
+
+    monkeypatch.setattr(burn_mod.shutil, "which", lambda name: "/usr/bin/ffmpeg")
+    monkeypatch.setattr(burn_mod, "_video_sync_args", lambda ff: ["-fps_mode", "vfr"])
+
+    cmds: list[list[str]] = []
+
+    def fake_run(cmd, **kw):
+        cmds.append(cmd)
+        Path(cmd[-1]).write_bytes(b"mp4")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(burn_mod.subprocess, "run", fake_run)
+
+    # 1. Clean video -> -fps_mode vfr + -c:a copy
+    monkeypatch.setattr(burn_mod, "probe_audio_sync_gaps", lambda _: {"has_audio": True, "has_audio_gaps": False})
+    burn_mod.burn_subtitles(vid, ass, out_clean)
+    assert "-fps_mode" in cmds[-1] and cmds[-1][cmds[-1].index("-fps_mode") + 1] == "vfr"
+    assert "-c:a" in cmds[-1] and cmds[-1][cmds[-1].index("-c:a") + 1] == "copy"
+
+    # 2. Gapped audio -> -fps_mode vfr + aresample async + aac re-encode
+    monkeypatch.setattr(burn_mod, "probe_audio_sync_gaps", lambda _: {"has_audio": True, "has_audio_gaps": True, "gap_seconds": 39.1})
+    burn_mod.burn_subtitles(vid, ass, out_gapped)
+    assert "-fps_mode" in cmds[-1] and cmds[-1][cmds[-1].index("-fps_mode") + 1] == "vfr"
+    assert "-af" in cmds[-1] and cmds[-1][cmds[-1].index("-af") + 1] == "aresample=async=1:first_pts=0"
+    assert "-c:a" in cmds[-1] and cmds[-1][cmds[-1].index("-c:a") + 1] == "aac"
+
+
+def test_regroup_does_not_orphan_cjk_trailing_particle_and_merges_tiny_fragments():
+    cfg = SegmentConfig(max_duration=5.5, max_word_gap=0.85, max_chars_per_line=10, max_lines=1)
+    # 10 chars already hit char_budget=10, followed immediately by trailing particle "了"
+    words = [
+        WordTiming(0.0, 0.8, "我说我表面用跳蛋"),
+        WordTiming(0.8, 1.3, "止痒"),
+        WordTiming(1.3, 1.5, "了"),
+        WordTiming(1.5, 2.3, "可是里面不行"),
+    ]
+    seg = Segment(0.0, 2.3, "我说我表面用跳蛋止痒了可是里面不行", "zh", words=words)
+    out = regroup_segment_by_words(seg, cfg)
+    assert any(s.text.endswith("止痒了") for s in out)
+    assert not any(s.text.startswith("了") for s in out)
+
+    # Tiny 2-char orphan fragment merges cleanly into the adjacent segment
+    norm_cfg = SegmentConfig(min_duration=0.8, max_duration=5.5, merge_gap=0.3)
+    merged = normalize_segments(
+        [
+            Segment(1.0, 2.1, "我用", language="zh"),  # 1.1s >= min_duration, but <= 3 CJK chars & no sentence punct
+            Segment(2.2, 3.6, "玻璃棒试试", language="zh"),
+        ],
+        norm_cfg,
+    )
+    assert len(merged) == 1
+    assert merged[0].text == "我用玻璃棒试试"
+
+
+def test_pipeline_passes_translated_context_across_batches(tiny_video):
+    from ecoup.subtitle.translate.gemini import GeminiTranslator
+
+    segs = [
+        Segment(0.1, 0.9, "我忍不住了", "zh"),
+        Segment(1.0, 1.8, "我受不了了", "zh"),
+        Segment(1.9, 2.8, "帮帮我吧", "zh"),
+        Segment(2.9, 3.8, "好不好", "zh"),
+    ]
+    recorded_before: list[list[TranslatedSegment]] = []
+
+    class RecordingTranslator:
+        stats = {"requests": 0}
+
+        def translate(self, batch, before=(), after=(), source_language=None):
+            self.stats["requests"] += 1
+            recorded_before.append(list(before))
+            return [TranslatedSegment(s.start, s.end, s.text, f"VI({s.text})", s.language) for s in batch]
+
+    cfg = SubtitleConfig()
+    cfg.burn_in = False
+    cfg.translate.batch_size = 2
+    cfg.translate.context_segments = 2
+
+    out_dir = tiny_video.parent / "ctx_out"
+    SubtitlePipeline(cfg, asr=FakeAsr(segs, lang="zh"), translator=RecordingTranslator()).run(tiny_video, out_dir=out_dir)
+
+    assert len(recorded_before) == 2
+    assert recorded_before[0] == []
+    assert len(recorded_before[1]) == 2
+    assert all(isinstance(x, TranslatedSegment) for x in recorded_before[1])
+    prompt_str = GeminiTranslator._user_prompt(segs[2:4], recorded_before[1], [])
+    assert "我忍不住了  =>  VI(我忍不住了)" in prompt_str
+    assert "Previous lines with their translations" in prompt_str
+
+
+def test_lead_in_and_acoustic_onset_snapping(tmp_path):
+    import math
+    import struct
+    import wave
+    from ecoup.subtitle.segments import snap_segments_to_speech_onset
+
+    # 1. Lead-in pulls start 0.18s earlier without overlapping prev.end or dropping < 0
+    cfg = SegmentConfig(min_duration=0.8, max_duration=5.5, lead_in=0.18, max_onset_snap=0.80)
+    out = normalize_segments(
+        [
+            Segment(0.05, 1.50, "First sentence."),
+            Segment(1.55, 3.00, "Second sentence."),
+            Segment(5.00, 6.20, "Third sentence."),
+        ],
+        cfg,
+    )
+    assert out[0].start == pytest.approx(0.0)
+    assert out[1].start == pytest.approx(1.50)  # clamped cleanly to prev.end
+    assert out[2].start == pytest.approx(4.82)  # 5.00 - 0.18
+
+    # 2. Synthetic WAV: silence [0..2.0s], tone [2.0..4.0s], silence [4.0..5.5s]
+    wav_path = tmp_path / "onset.wav"
+    sr = 16000
+    samples: list[int] = []
+    for i in range(int(5.5 * sr)):
+        t = i / sr
+        if 2.0 <= t < 4.0:
+            val = int(0.35 * 32767 * math.sin(2.0 * math.pi * 440.0 * t))
+        else:
+            val = 0
+        samples.append(val)
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(struct.pack(f"<{len(samples)}h", *samples))
+
+    # Late Whisper cue starting at 2.55s (0.55s after actual speech onset at 2.00s)
+    normed = normalize_segments([Segment(2.55, 4.0, "Late speech")], cfg)
+    snapped = snap_segments_to_speech_onset(normed, wav_path, cfg)
+    assert 1.50 <= snapped[0].start <= 2.00
+
+    # 3. Invalid/dummy WAV falls back gracefully without error
+    bad_wav = tmp_path / "dummy.wav"
+    bad_wav.write_bytes(b"RIFFdummy")
+    unchanged = snap_segments_to_speech_onset(normed, bad_wav, cfg)
+    assert unchanged[0].start == normed[0].start
+
+
 
 
 

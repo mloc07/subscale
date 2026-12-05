@@ -53,7 +53,7 @@ def check_ffmpeg() -> dict[str, any]:
 
     if ffmpeg_bin:
         try:
-            res = subprocess.run([ffmpeg_bin, "-version"], capture_output=True, text=True, check=False)
+            res = subprocess.run([ffmpeg_bin, "-version"], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
             if res.stdout:
                 first_line = res.stdout.splitlines()[0] if res.stdout.splitlines() else ""
                 info["version"] = first_line
@@ -61,7 +61,7 @@ def check_ffmpeg() -> dict[str, any]:
             pass
 
         try:
-            res = subprocess.run([ffmpeg_bin, "-encoders"], capture_output=True, text=True, check=False)
+            res = subprocess.run([ffmpeg_bin, "-encoders"], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
             if res.stdout:
                 info["h264_nvenc"] = "h264_nvenc" in res.stdout
                 info["hevc_nvenc"] = "hevc_nvenc" in res.stdout
@@ -127,6 +127,8 @@ def check_gpu() -> dict[str, any]:
                 [smi, "--query-gpu=name,driver_version,memory.total,temperature.gpu,power.draw", "--format=csv,noheader,nounits"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             if res.returncode == 0 and res.stdout.strip():
@@ -258,12 +260,17 @@ def main(args: Optional[list[str]] = None) -> int:
 
     # subtitle command
     sub_parser = subparsers.add_parser("subtitle", help="Auto subtitles: Whisper -> Gemini translation -> burn-in")
-    sub_parser.add_argument("-i", "--input", required=True, help="Path to input video")
+    sub_parser.add_argument("-i", "--input", required=True, help="Path to input video file or folder")
     sub_parser.add_argument("-o", "--output", help="Output video path (default: <input>_sub.mp4)")
-    sub_parser.add_argument("--out-dir", help="Directory for .srt/.ass/report files (default: next to output)")
+    sub_parser.add_argument("--out-dir", help="Directory for .srt/.ass/report/output files (default: next to input/output)")
+    sub_parser.add_argument("--recursive", action="store_true", help="When --input is a folder, scan subfolders recursively")
+    sub_parser.add_argument("--skip-existing", action="store_true", help="Skip videos whose <name>_sub.mp4 already exists")
     sub_parser.add_argument("--lang", default="auto", help="Source language code or 'auto'")
     sub_parser.add_argument("--target", default="vi", help="Target language code (default: vi)")
     sub_parser.add_argument("--whisper-model", default="large-v3")
+    sub_parser.add_argument("--audio-mode", default="off", choices=["off", "soft", "speech", "music"], help="VAD audio mode (default: off)")
+    sub_parser.add_argument("--compute-type", default="auto", help="CTranslate2 compute type (auto, float16, int8_float16, int8)")
+    sub_parser.add_argument("--no-word-timestamps", action="store_true", help="Disable word-level timestamp alignment")
     sub_parser.add_argument("--translate-model", default=None, help="Gemini model id (default from config)")
     sub_parser.add_argument("--context-note", default="", help="Free-form context for the translator")
     sub_parser.add_argument("--glossary", default=None, help="JSON file {\"term\": \"translation\"}")
@@ -318,13 +325,18 @@ def main(args: Optional[list[str]] = None) -> int:
     if parsed.command == "doctor":
         return run_doctor()
     elif parsed.command == "subtitle":
+        import copy
         import json
         from pathlib import Path
         from ecoup.subtitle.config import SubtitleConfig
         from ecoup.subtitle.pipeline import SubtitlePipeline
+        from ecoup.subtitle.queue import build_sub_output_path, discover_videos_in_folder
 
         cfg = SubtitleConfig()
         cfg.asr.model = parsed.whisper_model
+        cfg.asr.audio_mode = parsed.audio_mode
+        cfg.asr.compute_type = parsed.compute_type
+        cfg.asr.word_timestamps = not parsed.no_word_timestamps
         cfg.asr.language = None if parsed.lang == "auto" else parsed.lang
         cfg.translate.target_language = parsed.target
         if parsed.translate_model:
@@ -337,6 +349,76 @@ def main(args: Optional[list[str]] = None) -> int:
         cfg.burn.show_original = parsed.show_original
         if parsed.font:
             cfg.burn.font_name = parsed.font
+
+        input_path = Path(parsed.input)
+        if input_path.is_dir():
+            videos = discover_videos_in_folder(
+                input_path,
+                recursive=parsed.recursive,
+                skip_subbed=True,
+            )
+            if not videos:
+                print(f"[subtitle] No eligible videos found in folder: {input_path}")
+                return 1
+
+            total = len(videos)
+            done = 0
+            skipped = 0
+            failed = 0
+            results: list[dict] = []
+
+            for idx, vid in enumerate(videos, start=1):
+                out_path = build_sub_output_path(
+                    vid,
+                    output_dir=parsed.out_dir,
+                    base_input_dir=input_path,
+                    preserve_subdirs=parsed.recursive,
+                )
+                expected_artifact = (
+                    out_path
+                    if cfg.burn_in
+                    else out_path.parent / f"{vid.stem}.{cfg.translate.target_language}.srt"
+                )
+                if parsed.skip_existing and expected_artifact.exists() and expected_artifact.stat().st_size > 0:
+                    print(f"[subtitle {idx}/{total}] skip existing: {vid.name}", flush=True)
+                    skipped += 1
+                    results.append({"video": str(vid), "output": str(expected_artifact), "status": "skipped"})
+                    continue
+
+                item_cfg = copy.deepcopy(cfg)
+                if not parsed.cache_dir:
+                    item_cfg.translate.cache_dir = str(out_path.parent / "sub_cache")
+
+                def _on_batch_progress(step: str, frac: float, _idx=idx, _total=total, _name=vid.name) -> None:
+                    print(f"[subtitle {_idx}/{_total} {_name}] {step}: {int(frac * 100)}%", flush=True)
+
+                pipe = SubtitlePipeline(item_cfg, on_progress=_on_batch_progress)
+                try:
+                    rep = pipe.run(vid, output=out_path, out_dir=out_path.parent)
+                    if rep.cancelled:
+                        print(f"[subtitle {idx}/{total}] cancelled: {vid.name}")
+                        return 130
+                    done += 1
+                    results.append({"video": str(vid), "status": "done", "report": rep.to_dict()})
+                except KeyboardInterrupt:
+                    pipe.cancel()
+                    print("[subtitle] cancelled")
+                    return 130
+                except Exception as exc:
+                    failed += 1
+                    print(f"[subtitle {idx}/{total}] FAILED {vid.name}: {exc}", flush=True)
+                    results.append({"video": str(vid), "status": "failed", "error": str(exc)})
+
+            batch_summary = {
+                "folder": str(input_path),
+                "total": total,
+                "done": done,
+                "skipped": skipped,
+                "failed": failed,
+                "results": results,
+            }
+            print(json.dumps(batch_summary, ensure_ascii=False, indent=2))
+            return 0 if failed == 0 else 1
 
         def _on_progress(step: str, frac: float) -> None:
             print(f"[subtitle] {step}: {int(frac * 100)}%", flush=True)
